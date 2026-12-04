@@ -9,7 +9,8 @@ Dense Qwen3.5/3.6 hybrid CP2 SFT rejects adapters and quantized weights ([dense 
 Under EP, LoRA targets both attention (via PEFT) and the MoE experts (via native grouped adapters).
 
 Offline GRPO under CP is full fine-tuning only and rejects every adapter shape; SFT and SMPO keep
-their CP adapter support. Most other configurations take it. The embedding trainer
+their CP adapter support. Most other configurations take it; a random-weight SFT run (`init_from_scratch`)
+does not ([Pre-training](../training-methods/pretraining.md#random-initialization)). The embedding trainer
 accepts LoRA and DoRA, not QLoRA ([Embedding — PEFT / LoRA](../training-methods/embedding.md#peft--lora)).
 
 ## Supported methods
@@ -683,9 +684,9 @@ The tool resolves everything it rewrites against the base before the first write
 - embedding LoRA, or a `training_provenance.json` recording neutralized GptOss sinks over a base that stores no
   sink tensor;
 - a tensor the base stores packed (a non-float stored dtype, such as NVFP4 nibbles or MXFP8 bytes): a delta folded
-  into the stored values gives no weight ([Inkling 2](../models/inkling2.md#frozen-quantized-experts)). An adapter
-  over a quantized base merges when every tensor it rewrites is stored as a float, as an attention adapter over
-  gpt-oss's MXFP4 release is;
+  into the stored values gives no weight ([Frozen expert banks](low-precision-moe-kernels.md#frozen-expert-banks)). An
+  adapter over a quantized base merges when every tensor it rewrites is stored as a float, as an attention adapter over
+  gpt-oss's MXFP4 release or Muse Spark's NVFP4 release is;
 - a balancing sidecar naming a module the base lacks, at another expert count, or in a config-gated slot the base
   does not build (LFM-2 under `use_expert_bias: false`).
 
