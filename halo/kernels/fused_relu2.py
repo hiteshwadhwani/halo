@@ -1,14 +1,17 @@
-"""Fused ReLU² for expert MLPs, where its autocast semantics are pinned by the caller.
+"""Fused ReLU² for expert MLPs.
 
 The routed Nemotron-H expert path disables autocast because its square would otherwise return fp32 where the next
-``grouped_mm`` casts nothing back. Liger's Triton kernel preserves that pinned bf16 arithmetic in one pass. On CPU,
-or with autocast on, the eager expression is the contract.
+``grouped_mm`` casts nothing back. Liger's Triton kernel preserves that pinned bf16 arithmetic in one pass. The
+shared expert runs with autocast on, so its square returns fp32; a matching Triton pair preserves that contract too.
+On CPU, or for an unsupported dtype, the eager expression is the contract.
 """
 
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from liger_kernel.ops import LigerReLUSquaredFunction
 from torch import nn
 
@@ -21,10 +24,92 @@ class FusedReLUSquared(nn.Module):
             if torch.is_autocast_enabled("cuda"):
                 raise RuntimeError(
                     "FusedReLUSquared would change autocast's fp32 square; call it with autocast disabled, "
-                    "as the EP expert path does."
+                    "as the routed EP expert path does."
                 )
             return LigerReLUSquaredFunction.apply(x)
         return F.relu(x).square()
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _autocast_relu2_fwd_kernel(
+    x_ptr, out_ptr, n_rows, stride, N_COLS: tl.constexpr, BLOCK_M: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_M)
+    mask = cols < N_COLS
+    x = tl.load(x_ptr + row * stride + cols, mask=mask).to(tl.float32)
+    relu = tl.maximum(x, 0.0)
+    tl.store(out_ptr + row * stride + cols, relu * relu, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _autocast_relu2_bwd_kernel(
+    x_ptr, dy_ptr, dx_ptr, n_rows, stride, N_COLS: tl.constexpr, BLOCK_M: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_M)
+    mask = cols < N_COLS
+    x = tl.load(x_ptr + row * stride + cols, mask=mask).to(tl.float32)
+    dy = tl.load(dy_ptr + row * stride + cols, mask=mask).to(tl.float32)
+    tl.store(dx_ptr + row * stride + cols, dy * 2.0 * tl.maximum(x, 0.0), mask=mask)
+
+
+class _AutocastReLUSquared(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1])
+        if x2.stride(-1) != 1:
+            x2 = x2.contiguous()
+        rows, width = x2.shape
+        out = torch.empty(x2.shape, device=x.device, dtype=torch.float32)
+        block = triton.next_power_of_2(width)
+        _autocast_relu2_fwd_kernel[(rows,)](
+            x2, out, rows, x2.stride(0), N_COLS=width, BLOCK_M=block, num_warps=4
+        )
+        ctx.save_for_backward(x2)
+        ctx.shape = shape
+        return out.view(shape)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor) -> torch.Tensor:
+        (x2,) = ctx.saved_tensors
+        shape = ctx.shape
+        dy2 = dy.reshape(-1, shape[-1])
+        if dy2.stride(-1) != 1:
+            dy2 = dy2.contiguous()
+        rows, width = dy2.shape
+        dx = torch.empty(dy2.shape, device=dy.device, dtype=torch.float32)
+        block = triton.next_power_of_2(width)
+        _autocast_relu2_bwd_kernel[(rows,)](
+            x2, dy2, dx, rows, x2.stride(0), N_COLS=width, BLOCK_M=block, num_warps=4
+        )
+        return dx.view(shape)
+
+
+class AutocastReLUSquared(nn.Module):
+    """The shared expert's ReLU²: fp32 output under autocast, bf16 with autocast off, eager on CPU/other dtypes."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not x.is_cuda:
+            return F.relu(x).square()
+        if torch.is_autocast_enabled("cuda"):
+            if x.dtype is not torch.bfloat16:
+                return F.relu(x).square()
+            return _AutocastReLUSquared.apply(x)
+        return LigerReLUSquaredFunction.apply(x)
+
+
+def warm_autocast_relu2(device: torch.device, dtype: torch.dtype, width: int) -> None:
+    """Compile the shared activation's forward and backward before the run's first dispatch."""
+    if dtype is not torch.bfloat16 or width < 1:
+        return
+    with torch.inference_mode(False), torch.enable_grad():
+        for autocast in (True, False):
+            x = torch.zeros(2, width, device=device, dtype=dtype, requires_grad=True)
+            with torch.amp.autocast("cuda", dtype=dtype, enabled=autocast):
+                out = AutocastReLUSquared()(x)
+            out.sum().backward()
 
 
 def is_relu2_activation(act_fn: object) -> bool:

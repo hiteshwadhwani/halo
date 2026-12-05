@@ -9,7 +9,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.kernels.fused_relu2 import FusedReLUSquared, is_relu2_activation
+from halo.kernels.fused_relu2 import (
+    AutocastReLUSquared,
+    FusedReLUSquared,
+    is_relu2_activation,
+    warm_autocast_relu2,
+)
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -24,6 +29,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
 
+    # Set when the shared expert's autocast-aware ReLU² replaces its eager activation; warmed once per layer.
+    _shared_relu2_warmed: bool = False
+
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
         """The latent; the router's input width is the hidden state's, which never reaches the wire."""
@@ -35,6 +43,23 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.fc2_latent_proj = original_layer.fc2_latent_proj
         if is_relu2_activation(self.act_fn):
             self.act_fn = FusedReLUSquared()
+        shared = getattr(self, "shared_experts", None)
+        if shared is not None and is_relu2_activation(getattr(shared, "act_fn", None)):
+            shared.act_fn = AutocastReLUSquared()
+            width = getattr(shared, "intermediate_size", None)
+            self._shared_relu2_width = int(width if width is not None else shared.up_proj.out_features)
+
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        if self._shared_relu2_warmed or not hasattr(self, "_shared_relu2_width"):
+            return
+        self._shared_relu2_warmed = True
+        warm_autocast_relu2(device, dtype, self._shared_relu2_width)
+
+    def _start_shared_overlap(self, flat: torch.Tensor, shared_fn: Callable[[], torch.Tensor]):
+        """Warm this layer before the side stream launches, then start the shared FFN."""
+        self._warm_expert_kernels(flat.device, flat.dtype, flat.shape[-1], self.top_k)
+        return super()._start_shared_overlap(flat, shared_fn)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
