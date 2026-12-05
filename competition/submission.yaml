@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Broadcast Mamba group heads without a repeated temporary"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Replace the per-group repeat_interleave in Nemotron-H's grouped Mamba scan with a broadcast multiply over the group's heads. This removes one full intermediate tensor per Mamba layer while preserving outputs and gradients."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "2edfc96f20515d17341b90bbee25ac3186076df2"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 4096x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"        # path of the configuration it uses, if any
+  gpus: 8           # GPUs it needs, 1 to 8, on one node
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 7.8     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,80 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 6547.3
+  value: 6768.1
+  conditions: 'reference row nemotron-3.5-lightning-sft-ep8 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base 2edfc96f20515d17341b90bbee25ac3186076df2, gain 1.0337 (+3.37%):
+    the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (seq 1k, batch
+    1; seq 2k, batch 1). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss,
+    loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 36.0/36.0; seq 1k, largest batch that fits (32) 71.9/71.0;
+    seq 2k, batch 1 36.0/36.0; seq 2k, largest batch that fits (20) 82.6/81.5; seq 4k, batch 1 36.4/36.2; seq 4k, largest
+    batch that fits (11) 88.0/86.8; seq 8k, batch 1 39.6/39.4; seq 8k, largest batch that fits (6) 93.4/92.1; seq 16k, batch
+    1 50.3/49.9; seq 16k, largest batch that fits (3) 93.5/92.2; seq 32k, batch 1 72.0/71.1; seq 32k, largest batch that fits
+    (1) 72.0/71.1. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 41.1/41.4; seq 1k, largest
+    batch that fits (32) 45.1/44.6; seq 2k, batch 1 41.2/41.2; seq 2k, largest batch that fits (20) 45.7/45.9; seq 4k, batch
+    1 41.7/41.1; seq 4k, largest batch that fits (11) 46.5/45.8; seq 8k, batch 1 41.6/42.4; seq 8k, largest batch that fits
+    (6) 46.8/46.7; seq 16k, batch 1 43.3/42.6; seq 16k, largest batch that fits (3) 47.8/47.1; seq 32k, batch 1 45.4/44.6;
+    seq 32k, largest batch that fits (1) 45.4/44.6. Median seconds from launch to the start of the measured window, base/head:
+    seq 1k, batch 1 42.9/43.1; seq 1k, largest batch that fits (32) 61.2/60.0; seq 2k, batch 1 43.0/43.0; seq 2k, largest
+    batch that fits (20) 65.8/65.1; seq 4k, batch 1 44.3/43.6; seq 4k, largest batch that fits (11) 68.7/67.1; seq 8k, batch
+    1 46.1/46.7; seq 8k, largest batch that fits (6) 71.6/70.5; seq 16k, batch 1 52.1/51.0; seq 16k, largest batch that fits
+    (3) 73.5/71.7; seq 32k, batch 1 63.5/62.0; seq 32k, largest batch that fits (1) 63.5/62.0. Step-1 gradient norm, the base''s
+    median and range and the head''s median, printed and not judged: seq 1k, batch 1 9.8 (9.8 to 9.8)/9.8; seq 1k, largest
+    batch that fits (32) 10.4 (10.4 to 10.4)/10.4; seq 2k, batch 1 10.0 (10.0 to 10.0)/10.0; seq 2k, largest batch that fits
+    (20) 9.8 (9.8 to 9.8)/9.8; seq 4k, batch 1 9.6 (9.6 to 9.6)/9.6; seq 4k, largest batch that fits (11) 9.4 (9.4 to 9.4)/9.4;
+    seq 8k, batch 1 9.2 (9.2 to 9.2)/9.2; seq 8k, largest batch that fits (6) 9.4 (9.4 to 9.4)/9.4; seq 16k, batch 1 9.4 (9.4
+    to 9.4)/9.4; seq 16k, largest batch that fits (3) 9.2 (9.2 to 9.2)/9.2; seq 32k, batch 1 9.2 (9.2 to 9.2)/9.2; seq 32k,
+    largest batch that fits (1) 9.2 (9.2 to 9.2)/9.2. The update record, printed and not judged: the fewest parameters an
+    optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer steps matched the
+    first base repeat''s: seq 1k, batch 1 378/378, as the first base repeat; seq 1k, largest batch that fits (32) 378/378,
+    as the first base repeat; seq 2k, batch 1 378/378, as the first base repeat; seq 2k, largest batch that fits (20) 378/378,
+    as the first base repeat; seq 4k, batch 1 378/378, as the first base repeat; seq 4k, largest batch that fits (11) 378/378,
+    as the first base repeat; seq 8k, batch 1 378/378, as the first base repeat; seq 8k, largest batch that fits (6) 378/378,
+    as the first base repeat; seq 16k, batch 1 378/378, as the first base repeat; seq 16k, largest batch that fits (3) 378/378,
+    as the first base repeat; seq 32k, batch 1 378/378, as the first base repeat; seq 32k, largest batch that fits (1) 378/378,
+    as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 2372.0
+    value: 2442.5
+  - label: seq 1k, largest batch that fits (32)
+    baseline: 8157.8
+    value: 8496.8
+  - label: seq 2k, batch 1
+    baseline: 4754.5
+    value: 4777.5
+  - label: seq 2k, largest batch that fits (20)
+    baseline: 8183.3
+    value: 8534.6
+  - label: seq 4k, batch 1
+    baseline: 6434.1
+    value: 6652.5
+  - label: seq 4k, largest batch that fits (11)
+    baseline: 8124.5
+    value: 8466.8
+  - label: seq 8k, batch 1
+    baseline: 7274.6
+    value: 7583.8
+  - label: seq 8k, largest batch that fits (6)
+    baseline: 7953.8
+    value: 8298.3
+  - label: seq 16k, batch 1
+    baseline: 7477.1
+    value: 7799.4
+  - label: seq 16k, largest batch that fits (3)
+    baseline: 7663.5
+    value: 7992.2
+  - label: seq 32k, batch 1
+    baseline: 7263.0
+    value: 7554.0
+  - label: seq 32k, largest batch that fits (1)
+    baseline: 7263.0
+    value: 7554.0
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -92,9 +154,9 @@ optimization:
   category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row's fixed UltraChat conversations provide the chat labels; FineWeb raw text cannot replace them."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -155,11 +217,11 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+artifacts: ["artifacts/nemotron-reference/result.json", "artifacts/nemotron-reference/nemotron-full.log", "artifacts/nemotron-reference/repro-head.log", "artifacts/nemotron-reference/repro-base.log"] # paths with logs, traces or profiles
+agents: [{name: "OpenCode (Ergo)", model: "Ergo 1.0 (US)"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "Measured on Nemotron 3.5 Lightning full SFT at EP8 on 8x H200. The 1k and 2k batch-1 points were within noise. LoRA, other layouts and other model families were not measured."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", reference_row: "nemotron-3.5-lightning-sft-ep8"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
