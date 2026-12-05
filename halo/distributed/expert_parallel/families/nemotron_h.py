@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_relu2 import FusedReLUSquared, is_relu2_activation
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -32,6 +33,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
+
+    def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
+        super()._adopt_expert_compute(original_layer, experts)
+        if is_relu2_activation(self.act_fn):
+            self.act_fn = FusedReLUSquared()
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
