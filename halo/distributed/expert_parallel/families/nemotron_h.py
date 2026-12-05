@@ -33,9 +33,6 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
-
-    def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        super()._adopt_expert_compute(original_layer, experts)
         if is_relu2_activation(self.act_fn):
             self.act_fn = FusedReLUSquared()
 
