@@ -367,6 +367,21 @@ def test_the_activation_warm_up_runs_with_autocast_off(cuda_autocast_available):
         assert layer._warm_expert_activation(tokens).dtype == torch.bfloat16
 
 
+def test_shared_expert_overlap_follows_the_release_config_unless_the_env_overrides(monkeypatch):
+    """Lightning declares ``moe_shared_expert_overlap: true``; HALO_EP_SHARED_OVERLAP remains the explicit override."""
+    cases = ((True, None, True), (False, None, False), (True, "0", False), (False, "1", True))
+    for declared, override, expected in cases:
+        if override is None:
+            monkeypatch.delenv("HALO_EP_SHARED_OVERLAP", raising=False)
+        else:
+            monkeypatch.setenv("HALO_EP_SHARED_OVERLAP", override)
+        block = NemotronHMoE(
+            NemotronHConfig(**{**TINY_NEMOTRON_H_CONFIG, "moe_shared_expert_overlap": declared}), layer_idx=1
+        )
+        layer = EPNemotronHMoELayer(block, single_process_ep_config(E)).cpu()
+        assert layer._shared_overlap_enabled is expected
+
+
 def test_the_export_writes_every_expert_in_the_release_shape():
     reference, layer = _wrapped_block()
     exported = layer.gather_expert_state_dict()

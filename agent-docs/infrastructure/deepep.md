@@ -251,7 +251,9 @@ the busiest rank ([measured split](../optimization/throughput-benchmarks.md#wher
 
 `HALO_EP_SHARED_OVERLAP=1` hides part of the dispatch behind the shared-expert MLP. It gained 2.1–2.5% on
 Qwen3.5-35B-A3B and Qwen3.6-35B-A3B `ep8` at 16k, with a small reduction-order shift in the gradients, and cost 4.6% on
-Qwen3.5-122B-A10B `ep8` with activation offload at 64k. `HALO_DEEPEP_NUM_SMS` tunes the split.
+Qwen3.5-122B-A10B `ep8` with activation offload at 64k. The variable is an override: unset, a model config's
+`moe_shared_expert_overlap: true` turns it on, as Nemotron 3.5 Lightning's does; `HALO_EP_SHARED_OVERLAP=0` turns it
+off again. `HALO_DEEPEP_NUM_SMS` tunes the split.
 
 ## Dispatch token ceiling
 
