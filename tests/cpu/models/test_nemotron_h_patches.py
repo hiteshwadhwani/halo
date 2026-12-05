@@ -189,6 +189,20 @@ def test_the_grouped_body_equals_upstreams(batch, length):
         assert _rel(grad, upstream_grad) < _EXACT
 
 
+def test_the_grouped_scan_does_not_materialize_repeated_groups(monkeypatch):
+    """The per-group broadcast is the memory-saving form; a repeat_interleave would restore a full temporary."""
+
+    def refuse_repeat_interleave(*_args, **_kwargs):
+        raise AssertionError("the grouped scan materialized its per-group broadcast with repeat_interleave")
+
+    monkeypatch.setattr(torch.Tensor, "repeat_interleave", refuse_repeat_interleave)
+    inputs = _scan_inputs(2, 24, requires_grad=True)
+    arguments = _scan_arguments()
+    arguments.pop("return_final_states")
+    out, _ = nemotron_h._grouped_chunk_scan(**inputs, **arguments)
+    torch.autograd.grad(out.pow(2).sum(), list(inputs.values()))
+
+
 def test_the_grouped_body_carries_a_cached_state_as_upstreams():
     inputs = _scan_inputs(1, 24)
     upstream, upstream_final = UPSTREAM_MAMBA2_CHUNK_SCAN(**inputs, **_scan_arguments(return_final_states=True))

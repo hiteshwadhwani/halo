@@ -102,7 +102,10 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
 
     L = torch.exp(nemotron_modeling.segment_sum(A))
     G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
-    M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
+    M = (
+        G.unsqueeze(-1)
+        * L.permute(0, 2, 3, 4, 1).reshape(batch, chunks, chunk_size, chunk_size, groups, heads_per_group)
+    ).reshape(batch, chunks, chunk_size, chunk_size, heads)
     del G, L
     y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
     del M
