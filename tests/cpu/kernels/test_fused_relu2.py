@@ -1,5 +1,6 @@
 """Fused ReLU²: the eager CPU contract and the activation detector."""
 
+import pytest
 import torch
 import torch.nn.functional as F
 from transformers.activations import ACT2FN
@@ -22,3 +23,7 @@ def test_detects_relu2_and_rejects_other_activations():
     assert not is_relu2_activation(ACT2FN["silu"])
     assert not is_relu2_activation(lambda x: x)
     assert not is_relu2_activation(None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

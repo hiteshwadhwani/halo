@@ -1,9 +1,7 @@
 """Fused ReLU² for expert MLPs.
 
-The routed Nemotron-H expert path disables autocast because its square would otherwise return fp32 where the next
-``grouped_mm`` casts nothing back. Liger's Triton kernel preserves that pinned bf16 arithmetic in one pass. The
-shared expert runs with autocast on, so its square returns fp32; a matching Triton pair preserves that contract too.
-On CPU, or for an unsupported dtype, the eager expression is the contract.
+The routed Nemotron-H path runs bf16 with autocast off and uses Liger's kernel. The shared expert runs with autocast
+on, so a matching Triton pair preserves its fp32 square. CPU and other dtypes use eager.
 """
 
 from __future__ import annotations
