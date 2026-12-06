@@ -10,31 +10,37 @@ update this file in the same commit as the manifest, and state no number here th
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): nemotron-3.5-lightning-sft-ep8
 - Best-use tracks: none
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Team lead: @hiteshwadhwani
+- Branch of the public fork that holds the final code: submit/opt-nemotron
 
 ## What changed and why
 
-`_grouped_chunk_scan` formed the per-group causal mask with `repeat_interleave`, then multiplied it by the decay. This materialized a full per-head temporary in every Mamba layer. The change forms the same product with a broadcast over the group's heads, removing that temporary. Outputs and gradients are unchanged within the existing test tolerance.
+Three changes reduce Nemotron-H's MoE and Mamba work without changing its configuration:
+
+- `_grouped_chunk_scan` formed the per-group causal mask with `repeat_interleave`, then multiplied it by the decay. It now forms the same product with a broadcast over the group's heads, removing a full per-head temporary in every Mamba layer.
+- The shared expert runs on a side stream when the model's configuration enables overlap, instead of serializing the shared and routed branches.
+- Routed experts use Liger's fused ReLU² in the autocast-off path. Shared experts use a fused Triton ReLU² in the autocast path, with kernel warm-up before the side stream starts.
+
+All reference correctness checks passed on every repeat.
 
 ## Result
 
-On 8×H200 with `nemotron-3.5-lightning-sft-ep8`, 25 steps per launch and 3 repeats per side, the geometric mean over the row's 11 distinct points rose from **6,547.3 to 6,768.1 tokens/s/GPU**, a **3.37%** gain. Nine points were outside noise; the 1k and 2k batch-1 points were within noise. All correctness checks passed.
+On 8×H200 with `nemotron-3.5-lightning-sft-ep8`, 25 steps per launch and 3 repeats per side, the geometric mean over the row's 11 distinct points rose from **6,547.4 to 6,873.1 tokens/s/GPU**, a **4.97%** gain. Ten points were outside noise. The 1k batch-1 point was within noise; the 2k batch-1 point measured 0.978×.
 
 | Point | Base tokens/s/GPU | Head tokens/s/GPU |
 |---|---:|---:|
-| seq 1k, batch 1 | 2372.0 | 2442.5 |
-| seq 1k, largest batch that fits (32) | 8157.8 | 8496.8 |
-| seq 2k, batch 1 | 4754.5 | 4777.5 |
-| seq 2k, largest batch that fits (20) | 8183.3 | 8534.6 |
-| seq 4k, batch 1 | 6434.1 | 6652.5 |
-| seq 4k, largest batch that fits (11) | 8124.5 | 8466.8 |
-| seq 8k, batch 1 | 7274.6 | 7583.8 |
-| seq 8k, largest batch that fits (6) | 7953.8 | 8298.3 |
-| seq 16k, batch 1 | 7477.1 | 7799.4 |
-| seq 16k, largest batch that fits (3) | 7663.5 | 7992.2 |
-| seq 32k, batch 1 | 7263.0 | 7554.0 |
-| seq 32k, largest batch that fits (1) | 7263.0 | 7554.0 |
+| seq 1k, batch 1 | 2381.3 | 2330.3 |
+| seq 1k, largest batch that fits (32) | 8154.3 | 8690.0 |
+| seq 2k, batch 1 | 4740.4 | 4634.9 |
+| seq 2k, largest batch that fits (20) | 8188.1 | 8729.3 |
+| seq 4k, batch 1 | 6432.3 | 6777.0 |
+| seq 4k, largest batch that fits (11) | 8119.2 | 8651.1 |
+| seq 8k, batch 1 | 7275.6 | 7771.9 |
+| seq 8k, largest batch that fits (6) | 7951.7 | 8477.6 |
+| seq 16k, batch 1 | 7479.1 | 7960.5 |
+| seq 16k, largest batch that fits (3) | 7663.4 | 8149.3 |
+| seq 32k, batch 1 | 7262.4 | 7706.1 |
+| seq 32k, largest batch that fits (1) | 7262.4 | 7706.1 |
 
 ## How to reproduce
 
@@ -42,7 +48,7 @@ On 8×H200 with `nemotron-3.5-lightning-sft-ep8`, 25 steps per launch and 3 repe
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 4096x1
 ```
 
-Run from the checkout on 8×H200. The command takes 7.8 minutes from an empty scratch root and Hugging Face cache.
+Run from the checkout on 8×H200. The command takes 2.7 minutes from an empty scratch root and Hugging Face cache.
 
 ## What it builds on
 
@@ -50,7 +56,7 @@ Run from the checkout on 8×H200. The command takes 7.8 minutes from an empty sc
 
 ## Limits
 
-Measured on Nemotron 3.5 Lightning full SFT at EP8 on 8×H200. The 1k and 2k batch-1 points were within noise. LoRA, other layouts and other model families were not measured.
+Measured on Nemotron 3.5 Lightning full SFT at EP8 on 8×H200. The 1k batch-1 point was within noise; the 2k batch-1 point was 0.978×. LoRA, other layouts and other model families were not measured.
 
 ## Acknowledgment
 

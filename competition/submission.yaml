@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Broadcast Mamba group heads without a repeated temporary"
+title: "Fuse Nemotron-H MoE ReLU² and overlap shared experts"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Replace the per-group repeat_interleave in Nemotron-H's grouped Mamba scan with a broadcast multiply over the group's heads. This removes one full intermediate tensor per Mamba layer while preserving outputs and gradients."
+description: "Remove the repeated Mamba group-head temporary, overlap Nemotron-H's shared expert with the rest of the MoE on a side stream, and fuse the routed and shared ReLU² activations. The changes reduce intermediate memory traffic while preserving training behavior."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"        # path of the configuration it uses, if any
   gpus: 8           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 7.8     # how long the command takes on that hardware
+  minutes: 2.7     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -72,29 +72,29 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 6547.3
-  value: 6768.1
+  baseline: 6547.4
+  value: 6873.1
   conditions: 'reference row nemotron-3.5-lightning-sft-ep8 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 2edfc96f20515d17341b90bbee25ac3186076df2, gain 1.0337 (+3.37%):
+    warm-up launch per side, 3 interleaved repeats per side, base 2edfc96f20515d17341b90bbee25ac3186076df2, gain 1.0497 (+4.97%):
     the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (seq 1k, batch
-    1; seq 2k, batch 1). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss,
-    loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 36.0/36.0; seq 1k, largest batch that fits (32) 71.9/71.0;
-    seq 2k, batch 1 36.0/36.0; seq 2k, largest batch that fits (20) 82.6/81.5; seq 4k, batch 1 36.4/36.2; seq 4k, largest
-    batch that fits (11) 88.0/86.8; seq 8k, batch 1 39.6/39.4; seq 8k, largest batch that fits (6) 93.4/92.1; seq 16k, batch
-    1 50.3/49.9; seq 16k, largest batch that fits (3) 93.5/92.2; seq 32k, batch 1 72.0/71.1; seq 32k, largest batch that fits
-    (1) 72.0/71.1. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 41.1/41.4; seq 1k, largest
-    batch that fits (32) 45.1/44.6; seq 2k, batch 1 41.2/41.2; seq 2k, largest batch that fits (20) 45.7/45.9; seq 4k, batch
-    1 41.7/41.1; seq 4k, largest batch that fits (11) 46.5/45.8; seq 8k, batch 1 41.6/42.4; seq 8k, largest batch that fits
-    (6) 46.8/46.7; seq 16k, batch 1 43.3/42.6; seq 16k, largest batch that fits (3) 47.8/47.1; seq 32k, batch 1 45.4/44.6;
-    seq 32k, largest batch that fits (1) 45.4/44.6. Median seconds from launch to the start of the measured window, base/head:
-    seq 1k, batch 1 42.9/43.1; seq 1k, largest batch that fits (32) 61.2/60.0; seq 2k, batch 1 43.0/43.0; seq 2k, largest
-    batch that fits (20) 65.8/65.1; seq 4k, batch 1 44.3/43.6; seq 4k, largest batch that fits (11) 68.7/67.1; seq 8k, batch
-    1 46.1/46.7; seq 8k, largest batch that fits (6) 71.6/70.5; seq 16k, batch 1 52.1/51.0; seq 16k, largest batch that fits
-    (3) 73.5/71.7; seq 32k, batch 1 63.5/62.0; seq 32k, largest batch that fits (1) 63.5/62.0. Step-1 gradient norm, the base''s
-    median and range and the head''s median, printed and not judged: seq 1k, batch 1 9.8 (9.8 to 9.8)/9.8; seq 1k, largest
-    batch that fits (32) 10.4 (10.4 to 10.4)/10.4; seq 2k, batch 1 10.0 (10.0 to 10.0)/10.0; seq 2k, largest batch that fits
-    (20) 9.8 (9.8 to 9.8)/9.8; seq 4k, batch 1 9.6 (9.6 to 9.6)/9.6; seq 4k, largest batch that fits (11) 9.4 (9.4 to 9.4)/9.4;
-    seq 8k, batch 1 9.2 (9.2 to 9.2)/9.2; seq 8k, largest batch that fits (6) 9.4 (9.4 to 9.4)/9.4; seq 16k, batch 1 9.4 (9.4
+    1). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band,
+    loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 36.0/36.0; seq 1k, largest batch that fits (32) 71.9/71.1; seq
+    2k, batch 1 36.0/36.0; seq 2k, largest batch that fits (20) 82.6/81.6; seq 4k, batch 1 36.4/36.3; seq 4k, largest batch
+    that fits (11) 88.0/86.9; seq 8k, batch 1 39.6/39.5; seq 8k, largest batch that fits (6) 93.4/92.1; seq 16k, batch 1 50.3/49.9;
+    seq 16k, largest batch that fits (3) 93.5/92.2; seq 32k, batch 1 72.0/71.1; seq 32k, largest batch that fits (1) 72.0/71.1.
+    Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 40.9/41.7; seq 1k, largest batch that fits
+    (32) 44.8/44.9; seq 2k, batch 1 41.8/41.2; seq 2k, largest batch that fits (20) 45.5/45.2; seq 4k, batch 1 42.0/41.3;
+    seq 4k, largest batch that fits (11) 46.1/46.0; seq 8k, batch 1 42.1/41.7; seq 8k, largest batch that fits (6) 46.8/47.0;
+    seq 16k, batch 1 42.7/43.0; seq 16k, largest batch that fits (3) 47.2/47.0; seq 32k, batch 1 46.0/44.8; seq 32k, largest
+    batch that fits (1) 46.0/44.8. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch
+    1 42.6/43.5; seq 1k, largest batch that fits (32) 60.9/60.0; seq 2k, batch 1 43.5/43.0; seq 2k, largest batch that fits
+    (20) 65.5/64.1; seq 4k, batch 1 44.6/43.7; seq 4k, largest batch that fits (11) 68.4/66.9; seq 8k, batch 1 46.6/46.0;
+    seq 8k, largest batch that fits (6) 71.6/70.3; seq 16k, batch 1 51.5/51.2; seq 16k, largest batch that fits (3) 72.9/71.2;
+    seq 32k, batch 1 64.1/61.8; seq 32k, largest batch that fits (1) 64.1/61.8. Step-1 gradient norm, the base''s median and
+    range and the head''s median, printed and not judged: seq 1k, batch 1 9.8 (9.8 to 9.8)/9.8; seq 1k, largest batch that
+    fits (32) 10.4 (10.4 to 10.4)/10.4; seq 2k, batch 1 10.0 (10.0 to 10.0)/10.0; seq 2k, largest batch that fits (20) 9.8
+    (9.8 to 9.8)/9.8; seq 4k, batch 1 9.6 (9.6 to 9.6)/9.6; seq 4k, largest batch that fits (11) 9.4 (9.4 to 9.4)/9.4; seq
+    8k, batch 1 9.2 (9.2 to 9.2)/9.2; seq 8k, largest batch that fits (6) 9.4 (9.4 to 9.4)/9.4; seq 16k, batch 1 9.4 (9.4
     to 9.4)/9.4; seq 16k, largest batch that fits (3) 9.2 (9.2 to 9.2)/9.2; seq 32k, batch 1 9.2 (9.2 to 9.2)/9.2; seq 32k,
     largest batch that fits (1) 9.2 (9.2 to 9.2)/9.2. The update record, printed and not judged: the fewest parameters an
     optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer steps matched the
@@ -107,41 +107,41 @@ result:
     as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 2372.0
-    value: 2442.5
+    baseline: 2381.3
+    value: 2330.3
   - label: seq 1k, largest batch that fits (32)
-    baseline: 8157.8
-    value: 8496.8
+    baseline: 8154.3
+    value: 8690.0
   - label: seq 2k, batch 1
-    baseline: 4754.5
-    value: 4777.5
+    baseline: 4740.4
+    value: 4634.9
   - label: seq 2k, largest batch that fits (20)
-    baseline: 8183.3
-    value: 8534.6
+    baseline: 8188.1
+    value: 8729.3
   - label: seq 4k, batch 1
-    baseline: 6434.1
-    value: 6652.5
+    baseline: 6432.3
+    value: 6777.0
   - label: seq 4k, largest batch that fits (11)
-    baseline: 8124.5
-    value: 8466.8
+    baseline: 8119.2
+    value: 8651.1
   - label: seq 8k, batch 1
-    baseline: 7274.6
-    value: 7583.8
+    baseline: 7275.6
+    value: 7771.9
   - label: seq 8k, largest batch that fits (6)
-    baseline: 7953.8
-    value: 8298.3
+    baseline: 7951.7
+    value: 8477.6
   - label: seq 16k, batch 1
-    baseline: 7477.1
-    value: 7799.4
+    baseline: 7479.1
+    value: 7960.5
   - label: seq 16k, largest batch that fits (3)
-    baseline: 7663.5
-    value: 7992.2
+    baseline: 7663.4
+    value: 8149.3
   - label: seq 32k, batch 1
-    baseline: 7263.0
-    value: 7554.0
+    baseline: 7262.4
+    value: 7706.1
   - label: seq 32k, largest batch that fits (1)
-    baseline: 7263.0
-    value: 7554.0
+    baseline: 7262.4
+    value: 7706.1
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -220,7 +220,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: ["artifacts/nemotron-reference/result.json", "artifacts/nemotron-reference/nemotron-full.log", "artifacts/nemotron-reference/repro-head.log", "artifacts/nemotron-reference/repro-base.log"] # paths with logs, traces or profiles
 agents: [{name: "OpenCode (Ergo)", model: "Ergo 1.0 (US)"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "Measured on Nemotron 3.5 Lightning full SFT at EP8 on 8x H200. The 1k and 2k batch-1 points were within noise. LoRA, other layouts and other model families were not measured."
+limitations: "Measured on Nemotron 3.5 Lightning full SFT at EP8 on 8x H200. The 1k batch-1 point was within noise; the 2k batch-1 point was 0.978x. LoRA, other layouts and other model families were not measured."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
