@@ -1,0 +1,374 @@
+"""Fused Triton grouped gated RMSNorm matching ``NemotronHRMSNormGated``'s exact dtype and cast contract.
+
+Runs one forward pass and one atomic-free split-reduction backward pass on CUDA, preserving fp32 variance and the
+input-dtype cast before weight multiplication. Opt-in via ``HALO_NEMOTRON_FUSED_GATED_NORM``."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+
+from halo.env import env_flag
+
+_SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
+_MAX_GROUP_SIZE = 4096
+# Fixed split count so one backward Triton binary serves every batch size and sequence length without recompiling.
+_BWD_NUM_SPLITS = 64
+_ROUND_NONE = 0
+_ROUND_BF16 = 1
+_ROUND_FP16 = 2
+
+
+def uses_nemotron_fused_gated_norm() -> bool:
+    """Whether the fused Triton grouped gated RMSNorm is opted in for Nemotron-H Mamba layers."""
+    return env_flag("HALO_NEMOTRON_FUSED_GATED_NORM", False)
+
+
+def _resolve_round_mode(dtype: torch.dtype) -> int:
+    if dtype is torch.bfloat16:
+        return _ROUND_BF16
+    if dtype is torch.float16:
+        return _ROUND_FP16
+    return _ROUND_NONE
+
+
+def validate_gated_rms_norm_inputs(
+    hidden_states: torch.Tensor,
+    gate: torch.Tensor | None,
+    weight: torch.Tensor,
+    group_size: int,
+) -> None:
+    """Validate CUDA inputs for fused grouped gated RMSNorm; raises loudly on unsupported shapes or dtypes."""
+    if not hidden_states.is_cuda:
+        raise ValueError("fused_gated_rms_norm requires CUDA tensors; use the eager path on CPU.")
+    if hidden_states.ndim < 1:
+        raise ValueError(f"fused_gated_rms_norm requires at least 1D hidden_states, got shape {tuple(hidden_states.shape)}.")
+    hidden = hidden_states.shape[-1]
+    if group_size < 1 or hidden % group_size != 0:
+        raise ValueError(f"fused_gated_rms_norm requires hidden ({hidden}) divisible by group_size ({group_size}).")
+    if group_size > _MAX_GROUP_SIZE:
+        raise ValueError(f"fused_gated_rms_norm supports group_size <= {_MAX_GROUP_SIZE}, got {group_size}.")
+    if weight.shape != (hidden,):
+        raise ValueError(f"fused_gated_rms_norm weight shape {tuple(weight.shape)} does not match hidden ({hidden},).")
+    if gate is not None and gate.shape != hidden_states.shape:
+        raise ValueError(
+            f"fused_gated_rms_norm gate shape {tuple(gate.shape)} does not match hidden_states {tuple(hidden_states.shape)}."
+        )
+    if hidden_states.dtype not in _SUPPORTED_DTYPES or weight.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(
+            f"fused_gated_rms_norm unsupported dtypes hidden_states={hidden_states.dtype}, weight={weight.dtype}."
+        )
+    if gate is not None and gate.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"fused_gated_rms_norm unsupported gate.dtype={gate.dtype}.")
+
+
+@triton.jit(do_not_specialize=["n_rows", "stride_x", "stride_g", "stride_o", "eps"])
+def _gated_rms_norm_fwd_kernel(
+    x_ptr,
+    gate_ptr,
+    w_ptr,
+    out_ptr,
+    rstd_ptr,
+    n_rows,
+    stride_x,
+    stride_g,
+    stride_o,
+    eps,
+    HAS_GATE: tl.constexpr,
+    ROUND_MODE: tl.constexpr,
+    N_GROUPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // N_GROUPS
+    grp = pid % N_GROUPS
+    col_off = grp * GROUP_SIZE
+    offs = tl.arange(0, BLOCK_G).to(tl.int64)
+    mask = offs < GROUP_SIZE
+
+    x = tl.load(x_ptr + row * stride_x + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+
+    if HAS_GATE:
+        g = tl.load(gate_ptr + row * stride_g + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+        xg = x * (g * tl.sigmoid(g))
+    else:
+        xg = x
+
+    var = tl.sum(xg * xg, axis=0) / GROUP_SIZE
+    rstd = tl.rsqrt(var + eps)
+    tl.store(rstd_ptr + pid, rstd)
+
+    x_norm = xg * rstd
+    if ROUND_MODE == 1:
+        x_norm = x_norm.to(tl.bfloat16).to(tl.float32)
+    elif ROUND_MODE == 2:
+        x_norm = x_norm.to(tl.float16).to(tl.float32)
+
+    tl.store(out_ptr + row * stride_o + col_off + offs, x_norm * w, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows", "stride_dy", "stride_x", "stride_g", "stride_dx", "stride_dg"])
+def _gated_rms_norm_bwd_kernel(
+    dy_ptr,
+    x_ptr,
+    gate_ptr,
+    w_ptr,
+    rstd_ptr,
+    dx_ptr,
+    dgate_ptr,
+    dw_part_ptr,
+    n_rows,
+    stride_dy,
+    stride_x,
+    stride_g,
+    stride_dx,
+    stride_dg,
+    HAS_GATE: tl.constexpr,
+    ROUND_MODE: tl.constexpr,
+    OUT_ROUND_MODE: tl.constexpr,
+    N_GROUPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    grp = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1).to(tl.int64)
+    col_off = grp * GROUP_SIZE
+    offs = tl.arange(0, BLOCK_G).to(tl.int64)
+    mask = offs < GROUP_SIZE
+
+    w = tl.load(w_ptr + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+    dw_acc = tl.zeros((BLOCK_G,), dtype=tl.float32)
+
+    row = split
+    while row < n_rows:
+        dy = tl.load(dy_ptr + row * stride_dy + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + row * stride_x + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + row * N_GROUPS + grp).to(tl.float32)
+
+        if HAS_GATE:
+            g = tl.load(gate_ptr + row * stride_g + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+            g_sig = tl.sigmoid(g)
+            g_silu = g * g_sig
+            xg = x * g_silu
+        else:
+            g_sig = 0.0
+            g_silu = 1.0
+            xg = x
+
+        x_norm = xg * rstd
+        x_norm_out = x_norm
+        if ROUND_MODE == 1:
+            x_norm_out = x_norm.to(tl.bfloat16).to(tl.float32)
+        elif ROUND_MODE == 2:
+            x_norm_out = x_norm.to(tl.float16).to(tl.float32)
+        dw_prod = dy * x_norm_out
+        if OUT_ROUND_MODE == 1:
+            dw_prod = dw_prod.to(tl.bfloat16).to(tl.float32)
+        elif OUT_ROUND_MODE == 2:
+            dw_prod = dw_prod.to(tl.float16).to(tl.float32)
+        dw_acc += dw_prod
+
+        # Under bf16/fp16 input_dtype, eager casts normalized output to input_dtype before weight multiply,
+        # so the gradient entering the cast is (dy * weight).to(input_dtype) before promoting back to fp32.
+        dy_w = dy * w
+        if ROUND_MODE == 1:
+            dy_w = dy_w.to(tl.bfloat16).to(tl.float32)
+        elif ROUND_MODE == 2:
+            dy_w = dy_w.to(tl.float16).to(tl.float32)
+
+        dot = tl.sum(dy_w * x_norm, axis=0) / GROUP_SIZE
+        d_xg = rstd * (dy_w - x_norm * dot)
+
+        if HAS_GATE:
+            dx = d_xg * g_silu
+            d_silu = g_sig * (1.0 + g * (1.0 - g_sig))
+            dg = d_xg * x * d_silu
+            tl.store(dgate_ptr + row * stride_dg + col_off + offs, dg, mask=mask)
+        else:
+            dx = d_xg
+
+        tl.store(dx_ptr + row * stride_dx + col_off + offs, dx, mask=mask)
+        row += NUM_SPLITS
+
+    tl.store(dw_part_ptr + split * (N_GROUPS * GROUP_SIZE) + col_off + offs, dw_acc, mask=mask)
+
+
+class _FusedGroupedGatedRMSNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        gate: torch.Tensor | None,
+        weight: torch.Tensor,
+        group_size: int,
+        eps: float,
+    ) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        hidden = orig_shape[-1]
+        n_groups = hidden // group_size
+        x2 = hidden_states.reshape(-1, hidden)
+        if x2.stride(-1) != 1:
+            x2 = x2.contiguous()
+        n_rows = x2.shape[0]
+
+        has_gate = gate is not None
+        if has_gate:
+            g2 = gate.reshape(-1, hidden)
+            if g2.stride(-1) != 1:
+                g2 = g2.contiguous()
+        else:
+            g2 = x2
+
+        out_dtype = torch.promote_types(hidden_states.dtype, weight.dtype)
+        out = torch.empty((n_rows, hidden), device=hidden_states.device, dtype=out_dtype)
+        rstd = torch.empty((n_rows * n_groups,), device=hidden_states.device, dtype=torch.float32)
+        round_mode = _resolve_round_mode(hidden_states.dtype)
+        block_g = triton.next_power_of_2(group_size)
+
+        if n_rows > 0:
+            _gated_rms_norm_fwd_kernel[(n_rows * n_groups,)](
+                x2,
+                g2,
+                weight,
+                out,
+                rstd,
+                n_rows,
+                x2.stride(0),
+                g2.stride(0),
+                out.stride(0),
+                eps,
+                HAS_GATE=has_gate,
+                ROUND_MODE=round_mode,
+                N_GROUPS=n_groups,
+                GROUP_SIZE=group_size,
+                BLOCK_G=block_g,
+                num_warps=4,
+            )
+
+        ctx.save_for_backward(x2, g2 if has_gate else None, weight, rstd)
+        ctx.orig_shape = orig_shape
+        ctx.group_size = group_size
+        ctx.n_groups = n_groups
+        ctx.has_gate = has_gate
+        ctx.round_mode = round_mode
+        ctx.out_round_mode = _resolve_round_mode(out_dtype)
+        return out.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _FusedGroupedGatedRMSNorm._backward_impl(ctx, dy)
+
+    @staticmethod
+    def _backward_impl(ctx, dy: torch.Tensor):
+        x2, g2, weight, rstd = ctx.saved_tensors
+        hidden = x2.shape[-1]
+        n_rows = x2.shape[0]
+        dy2 = dy.reshape(-1, hidden)
+        if dy2.stride(-1) != 1:
+            dy2 = dy2.contiguous()
+
+        dx = torch.empty_like(x2)
+        dg = torch.empty_like(g2) if ctx.has_gate else dx
+        dw_part = torch.zeros((_BWD_NUM_SPLITS, hidden), device=x2.device, dtype=torch.float32)
+        block_g = triton.next_power_of_2(ctx.group_size)
+
+        if n_rows > 0:
+            _gated_rms_norm_bwd_kernel[(ctx.n_groups, _BWD_NUM_SPLITS)](
+                dy2,
+                x2,
+                g2 if ctx.has_gate else x2,
+                weight,
+                rstd,
+                dx,
+                dg,
+                dw_part,
+                n_rows,
+                dy2.stride(0),
+                x2.stride(0),
+                g2.stride(0) if ctx.has_gate else x2.stride(0),
+                dx.stride(0),
+                dg.stride(0),
+                HAS_GATE=ctx.has_gate,
+                ROUND_MODE=ctx.round_mode,
+                OUT_ROUND_MODE=ctx.out_round_mode,
+                N_GROUPS=ctx.n_groups,
+                GROUP_SIZE=ctx.group_size,
+                BLOCK_G=block_g,
+                NUM_SPLITS=_BWD_NUM_SPLITS,
+                num_warps=4,
+            )
+
+        dw = dw_part.sum(dim=0).to(weight.dtype)
+        return (
+            dx.view(ctx.orig_shape),
+            dg.view(ctx.orig_shape) if ctx.has_gate else None,
+            dw,
+            None,
+            None,
+        )
+
+
+def _eager_grouped_gated_rms_norm(
+    hidden_states: torch.Tensor,
+    gate: torch.Tensor | None,
+    weight: torch.Tensor,
+    group_size: int,
+    eps: float,
+) -> torch.Tensor:
+    input_dtype = hidden_states.dtype
+    hidden = hidden_states.to(torch.float32)
+    if gate is not None:
+        hidden = hidden * F.silu(gate.to(torch.float32))
+    *prefix_dims, last_dim = hidden.shape
+    group_count = last_dim // group_size
+    grouped = hidden.view(*prefix_dims, group_count, group_size)
+    variance = grouped.pow(2).mean(-1, keepdim=True)
+    grouped = grouped * torch.rsqrt(variance + eps)
+    return weight * grouped.view(*prefix_dims, last_dim).to(input_dtype)
+
+
+def fused_gated_rms_norm(
+    hidden_states: torch.Tensor,
+    gate: torch.Tensor | None,
+    weight: torch.Tensor,
+    group_size: int,
+    eps: float,
+) -> torch.Tensor:
+    """Grouped gated RMSNorm matching ``NemotronHRMSNormGated``: fused Triton on CUDA, eager on CPU."""
+    if not hidden_states.is_cuda:
+        return _eager_grouped_gated_rms_norm(hidden_states, gate, weight, group_size, eps)
+    validate_gated_rms_norm_inputs(hidden_states, gate, weight, group_size)
+    return _FusedGroupedGatedRMSNorm.apply(hidden_states, gate, weight, group_size, eps)
+
+
+def gated_rms_norm_compiled_kernel_counts() -> dict[str, int]:
+    """Number of compiled Triton binaries per gated RMSNorm kernel across devices."""
+    return {
+        kernel.__name__: sum(len(entry[0]) for entry in kernel.device_caches.values())
+        for kernel in (_gated_rms_norm_fwd_kernel, _gated_rms_norm_bwd_kernel)
+    }
+
+
+def warm_gated_rms_norm_kernels(
+    device: torch.device,
+    hidden_size: int,
+    group_size: int,
+    weight_dtype: torch.dtype,
+    eps: float = 1e-5,
+) -> None:
+    """Compile forward and backward Triton kernels for the production fp32-scan and bf16 input variants."""
+    if device.type != "cuda" or weight_dtype not in _SUPPORTED_DTYPES:
+        return
+    with torch.inference_mode(False), torch.enable_grad():
+        weight = torch.ones((hidden_size,), device=device, dtype=weight_dtype, requires_grad=True)
+        for input_dtype in dict.fromkeys((torch.float32, weight_dtype)):
+            x = torch.zeros((2, hidden_size), device=device, dtype=input_dtype, requires_grad=True)
+            gate = torch.zeros((2, hidden_size), device=device, dtype=weight_dtype, requires_grad=True)
+            out = fused_gated_rms_norm(x, gate, weight, group_size, eps)
+            torch.autograd.grad(out.sum(), (x, gate, weight))

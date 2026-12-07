@@ -4,25 +4,55 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.env import env_flag, env_positive_int
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+_DEFAULT_FLCE_TARGET_CHUNK_ROWS = 2048
+_FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(liger_fused_linear_cross_entropy).parameters)
+_UNFILTERABLE_FLCE_FLAGS = frozenset(
+    {"return_predicted_tokens", "return_z_loss", "use_token_scaling", "token_grad_output"}
+)
+
+
+def uses_flce_bounded_filter() -> bool:
+    """Whether Liger causal-LM FLCE pre-filters ignored rows and targets memory-bounded token chunks."""
+    return env_flag("HALO_FLCE_BOUNDED_FILTER", False)
+
+
+def resolve_flce_target_chunk_rows() -> int:
+    """Target rows per FLCE chunk when ``HALO_FLCE_BOUNDED_FILTER`` is enabled."""
+    return env_positive_int("HALO_FLCE_TARGET_CHUNK_ROWS", _DEFAULT_FLCE_TARGET_CHUNK_ROWS)
+
+
+def resolve_flce_chunk_mem_const(
+    num_tokens: int, vocab_size: int, hidden_size: int, target_chunk_rows: int
+) -> int:
+    """Compute ``chunk_mem_const`` so Liger FLCE targets ``target_chunk_rows`` per chunk while bounding transient
+    logits memory across batch sizes."""
+    if num_tokens <= 0 or vocab_size < 1 or hidden_size < 1 or target_chunk_rows < 1:
+        return 1
+    desired_chunks = max(1, triton.cdiv(num_tokens, target_chunk_rows))
+    return max(1, triton.cdiv(vocab_size, hidden_size * desired_chunks))
 
 
 @functools.lru_cache(maxsize=1)
@@ -127,6 +157,120 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _can_use_bounded_filtered_flce(hidden_states: torch.Tensor, kwargs: dict) -> bool:
+    if not (hidden_states.is_cuda and uses_flce_bounded_filter()):
+        return False
+    if kwargs.get("reduction") == "none":
+        return False
+    return not any(kwargs.get(flag) for flag in _UNFILTERABLE_FLCE_FLAGS)
+
+
+def _bounded_filtered_causal_lm_loss(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    kwargs: dict,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Liger causal-LM FLCE with ignored rows filtered before projection and memory-bounded chunk sizing,
+    preserving ``num_items_in_batch`` normalization, token accuracy and full ``dX``/``dW`` graph connectivity."""
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    num_items_in_batch = kwargs.get("num_items_in_batch")
+    softcap = kwargs.get("final_logit_softcapping")
+    return_token_accuracy = bool(kwargs.get("return_token_accuracy", False))
+    explicit_chunk_mem_const = kwargs.get("chunk_mem_const")
+
+    if shift_labels is None:
+        if labels is None:
+            raise ValueError("labels or shift_labels must be provided for fused causal LM loss.")
+        shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
+
+    hidden_size = lm_head_weight.shape[-1]
+    vocab_size = lm_head_weight.shape[0]
+    flat_hidden = hidden_states.reshape(-1, hidden_size)
+    flat_target = shift_labels.reshape(-1).to(flat_hidden.device)
+
+    valid_mask = flat_target != ignore_index
+    sel_hidden = flat_hidden[valid_mask]
+    sel_target = flat_target[valid_mask]
+    if sel_target.numel() == 0:
+        # Keep autograd edges to both hidden_states and lm_head.weight so FSDP2 reduce-scatter stays in step.
+        zero_loss = (flat_hidden[:0].sum() + lm_head_weight[:0].sum()).float()
+        zero_acc = torch.zeros((), dtype=torch.float32, device=flat_hidden.device) if return_token_accuracy else None
+        return zero_loss, zero_acc
+
+    reduction = "sum" if num_items_in_batch is not None else "mean"
+    chunk_mem_const = (
+        explicit_chunk_mem_const
+        if explicit_chunk_mem_const is not None
+        else resolve_flce_chunk_mem_const(
+            sel_target.numel(), vocab_size, hidden_size, resolve_flce_target_chunk_rows()
+        )
+    )
+    extra_kwargs = {
+        key: value
+        for key, value in kwargs.items()
+        if key in _FLCE_APPLICABLE_PARAMS
+        and key
+        not in {
+            "input",
+            "weight",
+            "target",
+            "ignore_index",
+            "reduction",
+            "softcap",
+            "return_token_accuracy",
+            "return_predicted_tokens",
+            "chunk_mem_const",
+        }
+    }
+    result = liger_fused_linear_cross_entropy(
+        sel_hidden,
+        lm_head_weight,
+        sel_target,
+        ignore_index=ignore_index,
+        reduction=reduction,
+        softcap=softcap,
+        return_token_accuracy=return_token_accuracy,
+        chunk_mem_const=chunk_mem_const,
+        **extra_kwargs,
+    )
+    loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
+    if reduction == "sum":
+        loss = loss / num_items_in_batch
+    return loss, token_accuracy
+
+
+def _warm_flce_kernel(model: nn.Module) -> None:
+    """Compile Liger's cross-entropy kernel for this model's vocabulary at load when bounded FLCE is opted in."""
+    if not uses_flce_bounded_filter():
+        return
+    base = base_transformers_model(model)
+    head = getattr(base, "lm_head", None)
+    weight = getattr(head, "weight", None)
+    if weight is None or weight.device.type != "cuda" or not weight.is_floating_point():
+        return
+    vocab_size, hidden_size = weight.shape
+    with torch.inference_mode(False), torch.enable_grad():
+        probe_h = torch.zeros((2, hidden_size), device=weight.device, dtype=weight.dtype, requires_grad=True)
+        probe_w = weight.detach()
+        probe_t = torch.zeros((2,), device=weight.device, dtype=torch.long)
+        res = liger_fused_linear_cross_entropy(
+            probe_h,
+            probe_w,
+            probe_t,
+            ignore_index=LABEL_IGNORE_INDEX,
+            reduction="sum",
+            return_token_accuracy=True,
+            chunk_mem_const=resolve_flce_chunk_mem_const(2, vocab_size, hidden_size, resolve_flce_target_chunk_rows()),
+        )
+        loss, _, _, _ = unpack_cross_entropy_result(res)
+        torch.autograd.grad(loss, (probe_h,))
+
+
+register_kernel_warmup(_warm_flce_kernel)
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -144,6 +288,10 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    if _can_use_bounded_filtered_flce(fused_hidden_states, kwargs):
+        return _bounded_filtered_causal_lm_loss(
+            fused_hidden_states, model.lm_head.weight, labels, shift_labels, kwargs
+        )
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
