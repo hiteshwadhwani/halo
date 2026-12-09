@@ -20,6 +20,7 @@ from halo.kernels.gated_rms_norm import (
 from halo.kernels.mamba_ssd import (
     mamba_ssd_chunk_scan,
     mamba_ssd_compiled_kernel_counts,
+    mamba_ssd_matmul_mode,
     warm_mamba_ssd_kernels,
 )
 from halo.model_loading.liger.cross_entropy import _fused_causal_lm_loss, _warm_flce_kernel
@@ -532,6 +533,52 @@ def test_fast_triton_launch_bit_exact():
             assert torch.equal(g_opt, g_ref), "Mamba SSD fast launch grad diverged"
 
 
+def test_mamba_ssd_tensor_core_modes():
+    """Verify tf32/bf16 Tensor Core SSD modes: parity, packed isolation, zero mid-run compile, loud validation."""
+    with _env(HALO_MAMBA_SSD_MATMUL_MODE="fp16"), pytest.raises(ValueError, match="HALO_MAMBA_SSD_MATMUL_MODE"):
+        mamba_ssd_matmul_mode()
+
+    H, P, G, N, L = 64, 64, 8, 128, 128
+    torch.manual_seed(17)
+    x = torch.randn(1, 512, H, P, device="cuda", dtype=torch.bfloat16) * 0.5
+    dt = torch.randn(1, 512, H, device="cuda", dtype=torch.bfloat16) * 0.5
+    A = -torch.exp(torch.randn(H, device="cuda", dtype=torch.float32) * 0.5 - 1.0)
+    B = torch.randn(1, 512, G, N, device="cuda", dtype=torch.bfloat16) * 0.25
+    C = torch.randn(1, 512, G, N, device="cuda", dtype=torch.bfloat16) * 0.25
+    D = torch.randn(H, device="cuda", dtype=torch.float32)
+    dt_bias = torch.randn(H, device="cuda", dtype=torch.float32) * 0.5
+    init_s = torch.randn(1, H, P, N, device="cuda", dtype=torch.float32) * 0.1
+    dy = torch.randn(1, 512, H, P, device="cuda", dtype=torch.float32) * 0.1
+    df = torch.randn(1, H, P, N, device="cuda", dtype=torch.float32) * 0.1
+
+    in_r = [t.detach().clone().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias, init_s)]
+    with _env(HALO_MAMBA_SSD_KERNEL="1", HALO_MAMBA_SSD_MATMUL_MODE="fp32"), torch.amp.autocast("cuda", enabled=False):
+        yr, fsr = mamba_ssd_chunk_scan(in_r[0], in_r[1], in_r[2], in_r[3], in_r[4], L, in_r[5], in_r[6], in_r[7], True, _DT_LIMIT)
+        ((yr * dy).sum() + (fsr * df).sum()).backward()
+
+    for mode, y_tol, g_tol in (("tf32", 1e-3, 4e-3), ("bf16", 5e-3, 1e-2)):
+        with _env(HALO_MAMBA_SSD_KERNEL="1", HALO_MAMBA_SSD_MATMUL_MODE=mode):
+            warm_mamba_ssd_kernels(torch.device("cuda"), torch.bfloat16, H, P, G, N, L)
+            before = mamba_ssd_compiled_kernel_counts()
+            in_t = [t.detach().clone().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias, init_s)]
+            with torch.amp.autocast("cuda", enabled=False):
+                yt, fst = mamba_ssd_chunk_scan(
+                    in_t[0], in_t[1], in_t[2], in_t[3], in_t[4], L, in_t[5], in_t[6], in_t[7], True, _DT_LIMIT
+                )
+                ((yt * dy).sum() + (fst * df).sum()).backward()
+            assert mamba_ssd_compiled_kernel_counts() == before, f"{mode} compiled mid-run after warmup"
+            assert torch.isfinite(yt).all() and torch.isfinite(fst).all()
+            assert _rel_l2(yt, yr) < y_tol, f"{mode} y_rel={_rel_l2(yt, yr):.3e} >= {y_tol}"
+            assert _rel_l2(fst, fsr) < y_tol, f"{mode} fs_rel={_rel_l2(fst, fsr):.3e} >= {y_tol}"
+            for idx, name in enumerate(("dx", "ddt", "dA", "dB", "dC", "dD", "dbias", "dinit")):
+                assert torch.isfinite(in_t[idx].grad).all()
+                assert _rel_l2(in_t[idx].grad, in_r[idx].grad) < g_tol, (
+                    f"{mode} {name}={_rel_l2(in_t[idx].grad, in_r[idx].grad):.3e} >= {g_tol}"
+                )
+            # Scoped TF32 must never leak to global torch.backends.cuda.matmul.allow_tf32.
+            assert not torch.backends.cuda.matmul.allow_tf32
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba_ssd", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -541,6 +588,7 @@ def run(ctx) -> dict:
     record_check(checks, "gated_rms_norm_all_dtypes_and_warmup", test_gated_rms_norm_all_dtypes_and_warmup)
     record_check(checks, "bounded_filtered_flce_parity_and_real_batches", test_bounded_filtered_flce_parity_and_real_batches)
     record_check(checks, "fast_triton_launch_bit_exact", test_fast_triton_launch_bit_exact)
+    record_check(checks, "mamba_ssd_tensor_core_modes", test_mamba_ssd_tensor_core_modes)
     return {"checks": checks}
 
 

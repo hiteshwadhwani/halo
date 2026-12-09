@@ -1,20 +1,24 @@
-"""Independent exact-fp32 Mamba-2 structured state-space duality (SSD) chunk scan for CUDA.
+"""Independent Mamba-2 structured state-space duality (SSD) chunk scan for CUDA.
 
-Combines Triton kernels for fused scan/decay/layout passes with cuBLAS fp32 batched GEMMs over grouped B/C,
+Combines Triton kernels for fused scan/decay/layout passes with cuBLAS batched GEMMs over grouped B/C,
 avoiding materialized ``[B, C, H, L, L]`` intermediates between forward and backward. Opt-in via
-``HALO_MAMBA_SSD_KERNEL``."""
+``HALO_MAMBA_SSD_KERNEL`` with contraction precision controlled by ``HALO_MAMBA_SSD_MATMUL_MODE``."""
 
 from __future__ import annotations
+
+import contextlib
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.kernels.triton_launch import launch_triton_fast
 
 _SUPPORTED_INPUT_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
+_MATMUL_MODES = frozenset({"fp32", "tf32", "bf16"})
+_MATMUL_MODE_CODE = {"fp32": 0, "tf32": 1, "bf16": 2}
 _MIN_CHUNK_SIZE = 8
 _MAX_CHUNK_SIZE = 256
 _MAX_HEAD_DIM = 256
@@ -22,8 +26,39 @@ _MAX_STATE_SIZE = 256
 
 
 def uses_mamba_ssd_kernel() -> bool:
-    """Whether the independent exact-fp32 Mamba-2 SSD CUDA kernel is enabled (default on)."""
+    """Whether the independent Mamba-2 SSD CUDA kernel is enabled (default on)."""
     return env_flag("HALO_MAMBA_SSD_KERNEL", True)
+
+
+def mamba_ssd_matmul_mode() -> str:
+    """Matmul contraction precision for the CUDA Mamba SSD kernel: 'fp32' (default), 'tf32', or 'bf16'."""
+    mode = env_str("HALO_MAMBA_SSD_MATMUL_MODE", "fp32").lower()
+    if mode not in _MATMUL_MODES:
+        raise ValueError(
+            f"Invalid HALO_MAMBA_SSD_MATMUL_MODE={mode!r}; expected one of {sorted(_MATMUL_MODES)}."
+        )
+    return mode
+
+
+@contextlib.contextmanager
+def _scoped_tf32(enabled: bool):
+    """Temporarily set cuBLAS TF32 allowance for SSD contractions without leaking globally."""
+    prev = torch.backends.cuda.matmul.allow_tf32
+    if prev == enabled:
+        yield
+        return
+    torch.backends.cuda.matmul.allow_tf32 = enabled
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+def _bmm_out_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Batched GEMM returning FP32, using native mixed-precision out_dtype for low-precision operands."""
+    if a.dtype == torch.float32:
+        return torch.bmm(a, b)
+    return torch.bmm(a, b, out_dtype=torch.float32)
 
 
 def validate_mamba_ssd_inputs(
@@ -184,7 +219,7 @@ def _prep_fwd_kernel(
             + pid_h * stride_uh_h
             + ol[:, None] * stride_uh_l
             + offs_p[None, :] * stride_uh_p,
-            u_tile,
+            u_tile.to(u_h_ptr.dtype.element_ty),
             mask=mask_p[None, :],
         )
         tl.store(
@@ -195,7 +230,7 @@ def _prep_fwd_kernel(
             + ol[:, None] * stride_ud_l
             + pid_q * stride_ud_q
             + offs_p[None, :] * stride_ud_p,
-            ud_tile,
+            ud_tile.to(u_dec_g_ptr.dtype.element_ty),
             mask=mask_p[None, :],
         )
 
@@ -257,8 +292,8 @@ def _pack_bc_kernel(
         + offs_l[:, None] * stride_Bg_l
         + offs_n[None, :] * stride_Bg_n
     )
-    tl.store(Bg_ptr + dst, b_tile, mask=mask_n[None, :])
-    tl.store(Cg_ptr + dst, c_tile, mask=mask_n[None, :])
+    tl.store(Bg_ptr + dst, b_tile.to(Bg_ptr.dtype.element_ty), mask=mask_n[None, :])
+    tl.store(Cg_ptr + dst, c_tile.to(Cg_ptr.dtype.element_ty), mask=mask_n[None, :])
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -304,8 +339,16 @@ def _unpack_dbc_kernel(
         + offs_n[None, :] * stride_Bg_n
     )
     dst = pid_b * stride_B_b + t[:, None] * stride_B_t + pid_g * stride_B_g + offs_n[None, :] * stride_B_n
-    tl.store(dB_ptr + dst, tl.load(dBg_ptr + src, mask=mask, other=0.0), mask=mask)
-    tl.store(dC_ptr + dst, tl.load(dCg_ptr + src, mask=mask, other=0.0), mask=mask)
+    tl.store(
+        dB_ptr + dst,
+        tl.load(dBg_ptr + src, mask=mask, other=0.0).to(dB_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        dC_ptr + dst,
+        tl.load(dCg_ptr + src, mask=mask, other=0.0).to(dC_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 @triton.jit(do_not_specialize=["C_chunks", "stride_in_b", "stride_in_h", "stride_in_p", "stride_in_n"])
@@ -377,7 +420,7 @@ def _state_passing_fwd_kernel(
     )
 
     for c in range(C_chunks):
-        tl.store(prev_states_ptr + st_off + c * stride_st_c, s, mask=mask)
+        tl.store(prev_states_ptr + st_off + c * stride_st_c, s.to(prev_states_ptr.dtype.element_ty), mask=mask)
         da_end = tl.load(da_base + c * stride_da_c).to(tl.float32)
         st_c = tl.load(states_ptr + st_off + c * stride_st_c, mask=mask, other=0.0).to(tl.float32)
         s = s * tl.exp(da_end) + st_c
@@ -441,7 +484,7 @@ def _build_decay_mask_kernel(
     )
 
     if pid_l * BLOCK_L + BLOCK_L - 1 < pid_s * BLOCK_S:
-        tl.store(m_ptrs, tl.zeros((BLOCK_L, BLOCK_S), dtype=tl.float32))
+        tl.store(m_ptrs, tl.zeros((BLOCK_L, BLOCK_S), dtype=M_ptr.dtype.element_ty))
         return
 
     da_base = dA_cs_ptr + pid_b * stride_da_b + pid_h * stride_da_h + pid_c * stride_da_c
@@ -458,7 +501,7 @@ def _build_decay_mask_kernel(
 
     causal = offs_l[:, None] >= offs_s[None, :]
     m_tile = tl.where(causal, g_tile * tl.exp(tl.minimum((da_l[:, None] - da_s[None, :]).to(tl.float32), 0.0)), 0.0)
-    tl.store(m_ptrs, m_tile)
+    tl.store(m_ptrs, m_tile.to(M_ptr.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -599,8 +642,9 @@ def _fused_y_diag_combine_kernel(
     BLOCK_L: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_P: tl.constexpr,
+    MATMUL_MODE: tl.constexpr,
 ):
-    """Fused lower-triangular exact-IEEE-FP32 ``M @ u + y_off * exp(dA_cs) + D * x`` without materializing ``M``."""
+    """Fused lower-triangular ``M @ u + y_off * exp(dA_cs) + D * x`` without materializing ``M``."""
     pid_b = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
     pid_hl = tl.program_id(2).to(tl.int64)
@@ -628,8 +672,13 @@ def _fused_y_diag_combine_kernel(
         g_tile = tl.load(g_base + offs_s[None, :] * stride_g_s).to(tl.float32)
         lower = offs_l[:, None] >= offs_s[None, :]
         m_tile = tl.where(lower, g_tile * tl.exp(tl.minimum((da_l[:, None] - da_s[None, :]).to(tl.float32), 0.0)), 0.0)
-        u_tile = tl.load(u_base + offs_s[:, None] * stride_u_s, mask=mask_p[None, :], other=0.0).to(tl.float32)
-        acc = tl.dot(m_tile, u_tile, acc=acc, input_precision="ieee")
+        u_raw = tl.load(u_base + offs_s[:, None] * stride_u_s, mask=mask_p[None, :], other=0.0)
+        if MATMUL_MODE == 0:
+            acc = tl.dot(m_tile, u_raw.to(tl.float32), acc=acc, input_precision="ieee")
+        elif MATMUL_MODE == 1:
+            acc = tl.dot(m_tile, u_raw.to(tl.float32), acc=acc, input_precision="tf32")
+        else:
+            acc = tl.dot(m_tile.to(tl.bfloat16), u_raw.to(tl.bfloat16), acc=acc)
 
     t = pid_c * CHUNK_SIZE + offs_l
     mask_t = t < T
@@ -766,7 +815,7 @@ def _prep_bwd_dy_kernel(
         + pid_h * stride_dyh_h
         + offs_l[:, None] * stride_dyh_l
         + offs_p[None, :] * stride_dyh_p,
-        dy_t,
+        dy_t.to(dy_h_ptr.dtype.element_ty),
         mask=mask_p[None, :],
     )
     tl.store(
@@ -777,7 +826,7 @@ def _prep_bwd_dy_kernel(
         + offs_l[:, None] * stride_dyeg_l
         + pid_q * stride_dyeg_q
         + offs_p[None, :] * stride_dyeg_p,
-        dy_exp,
+        dy_exp.to(dy_exp_g_ptr.dtype.element_ty),
         mask=mask_p[None, :],
     )
 
@@ -886,7 +935,7 @@ def _state_passing_bwd_kernel(
 
     for idx in range(C_chunks):
         c = C_chunks - 1 - idx
-        tl.store(dstates_ptr + st_off + c * stride_st_c, ds, mask=mask)
+        tl.store(dstates_ptr + st_off + c * stride_st_c, ds.to(dstates_ptr.dtype.element_ty), mask=mask)
         da_end = tl.load(da_base + c * stride_da_c).to(tl.float32)
         scale = tl.exp(da_end)
         ps_c = tl.load(prev_states_ptr + st_off + c * stride_st_c, mask=mask, other=0.0).to(tl.float32)
@@ -964,7 +1013,7 @@ def _dM_to_dCB_ddA_kernel(
         + offs_s[None, :] * stride_G_s
     )
     if pid_l * BLOCK_L + BLOCK_L - 1 < pid_s * BLOCK_S:
-        tl.store(dCB_g_ptr + g_off, tl.zeros((BLOCK_L, BLOCK_S), dtype=tl.float32))
+        tl.store(dCB_g_ptr + g_off, tl.zeros((BLOCK_L, BLOCK_S), dtype=dCB_g_ptr.dtype.element_ty))
         for q in range(HPG):
             h = pid_g * HPG + q
             tl.store(
@@ -1030,7 +1079,7 @@ def _dM_to_dCB_ddA_kernel(
             tl.sum(ddA_mat, axis=0),
         )
 
-    tl.store(dCB_g_ptr + g_off, dCB_acc)
+    tl.store(dCB_g_ptr + g_off, dCB_acc.to(dCB_g_ptr.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -1224,8 +1273,9 @@ def _fused_du_dx_state_ddA_kernel(
     BLOCK_S: tl.constexpr,
     BLOCK_L: tl.constexpr,
     BLOCK_P: tl.constexpr,
+    MATMUL_MODE: tl.constexpr,
 ):
-    """Fused upper-triangular exact-IEEE-FP32 ``M^T @ dy + du_state`` -> ``(dx, ddt_u, ddA_state)`` without ``M``."""
+    """Fused upper-triangular ``M^T @ dy + du_state`` -> ``(dx, ddt_u, ddA_state)`` without ``M``."""
     pid_b = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
     pid_hs = tl.program_id(2).to(tl.int64)
@@ -1253,8 +1303,13 @@ def _fused_du_dx_state_ddA_kernel(
         g_t = tl.load(g_base + offs_l[None, :] * stride_g_l).to(tl.float32)
         valid = offs_l[None, :] >= offs_s[:, None]
         m_t = tl.where(valid, g_t * tl.exp(tl.minimum((da_l[None, :] - da_s[:, None]).to(tl.float32), 0.0)), 0.0)
-        dy_tile = tl.load(dyh_base + offs_l[:, None] * stride_dyh_l, mask=mask_p[None, :], other=0.0).to(tl.float32)
-        dud = tl.dot(m_t, dy_tile, acc=dud, input_precision="ieee")
+        dy_raw = tl.load(dyh_base + offs_l[:, None] * stride_dyh_l, mask=mask_p[None, :], other=0.0)
+        if MATMUL_MODE == 0:
+            dud = tl.dot(m_t, dy_raw.to(tl.float32), acc=dud, input_precision="ieee")
+        elif MATMUL_MODE == 1:
+            dud = tl.dot(m_t, dy_raw.to(tl.float32), acc=dud, input_precision="tf32")
+        else:
+            dud = tl.dot(m_t.to(tl.bfloat16), dy_raw.to(tl.bfloat16), acc=dud)
 
     t = pid_c * CHUNK_SIZE + offs_s
     mt = t < T
@@ -1396,6 +1451,14 @@ def _stride_sig(t: torch.Tensor) -> int:
 class _MambaSSDScan(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dt_eff, A, B_in, C_in, D, initial_states, chunk_size: int):
+        matmul_mode = mamba_ssd_matmul_mode()
+        with _scoped_tf32(matmul_mode == "tf32"):
+            return _MambaSSDScan._forward_impl(ctx, x, dt_eff, A, B_in, C_in, D, initial_states, chunk_size, matmul_mode)
+
+    @staticmethod
+    def _forward_impl(ctx, x, dt_eff, A, B_in, C_in, D, initial_states, chunk_size: int, matmul_mode: str):
+        gemm_dtype = torch.bfloat16 if matmul_mode == "bf16" else torch.float32
+        matmul_mode_code = _MATMUL_MODE_CODE[matmul_mode]
         batch, length, heads, head_dim = x.shape
         groups, state_size = B_in.shape[2], B_in.shape[3]
         hpg = heads // groups
@@ -1421,14 +1484,14 @@ class _MambaSSDScan(torch.autograd.Function):
         dt_sig = _stride_sig(dt_c)
         bc_sig = (_stride_sig(B_c), _stride_sig(C_c))
         dA_cs = torch.empty((batch, heads, chunks, chunk_size), device=x.device, dtype=torch.float64)
-        u_h = torch.empty((batch, chunks, heads, chunk_size, head_dim), device=x.device, dtype=torch.float32)
+        u_h = torch.empty((batch, chunks, heads, chunk_size, head_dim), device=x.device, dtype=gemm_dtype)
         u_dec_g = torch.empty(
-            (batch, chunks, groups, chunk_size, hpg, head_dim), device=x.device, dtype=torch.float32
+            (batch, chunks, groups, chunk_size, hpg, head_dim), device=x.device, dtype=gemm_dtype
         )
         launch_triton_fast(
             _prep_fwd_kernel,
             (batch, chunks, heads),
-            (x_c.dtype, dt_c.dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig, dt_sig),
+            (x_c.dtype, dt_c.dtype, gemm_dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig, dt_sig),
             (
                 x_c,
                 dt_c,
@@ -1466,12 +1529,12 @@ class _MambaSSDScan(torch.autograd.Function):
             tensor_count=5,
         )
 
-        B_g = torch.empty((batch, chunks, groups, chunk_size, state_size), device=x.device, dtype=torch.float32)
+        B_g = torch.empty((batch, chunks, groups, chunk_size, state_size), device=x.device, dtype=gemm_dtype)
         C_g = torch.empty_like(B_g)
         launch_triton_fast(
             _pack_bc_kernel,
             (batch, chunks, groups * (chunk_size // block_l)),
-            (B_c.dtype, C_c.dtype, state_size, chunk_size, block_l, block_n, bc_sig),
+            (B_c.dtype, C_c.dtype, gemm_dtype, state_size, chunk_size, block_l, block_n, bc_sig),
             (
                 B_c,
                 C_c,
@@ -1502,18 +1565,18 @@ class _MambaSSDScan(torch.autograd.Function):
         C_g_3d = C_g.view(bcg, chunk_size, state_size)
 
         G_cb = torch.bmm(C_g_3d, B_g_3d.transpose(1, 2)).view(batch, chunks, groups, chunk_size, chunk_size)
-        states_g = torch.bmm(B_g_3d.transpose(1, 2), u_dec_g.view(bcg, chunk_size, hpg * head_dim)).view(
+        states_g = _bmm_out_fp32(B_g_3d.transpose(1, 2), u_dec_g.view(bcg, chunk_size, hpg * head_dim)).view(
             batch, chunks, groups, state_size, hpg, head_dim
         )
 
-        prev_states_g = torch.empty_like(states_g)
+        prev_states_g = torch.empty(states_g.shape, device=x.device, dtype=gemm_dtype)
         final_state = torch.empty((batch, heads, head_dim, state_size), device=x.device, dtype=torch.float32)
         block_n_sp = min(8, block_n)
         has_init = init_c is not None
         launch_triton_fast(
             _state_passing_fwd_kernel,
             (batch, heads, triton.cdiv(state_size, block_n_sp)),
-            (has_init, state_size, head_dim, chunk_size, hpg, block_n_sp, block_p),
+            (has_init, gemm_dtype, state_size, head_dim, chunk_size, hpg, block_n_sp, block_p),
             (
                 states_g,
                 dA_cs,
@@ -1559,7 +1622,7 @@ class _MambaSSDScan(torch.autograd.Function):
             launch_triton_fast(
                 _fused_y_diag_combine_kernel,
                 (batch, chunks, heads * (chunk_size // block_l_f)),
-                (x_c.dtype, head_dim, chunk_size, hpg, block_l_f, block_s_f, block_p, x_sig),
+                (x_c.dtype, gemm_dtype, matmul_mode_code, head_dim, chunk_size, hpg, block_l_f, block_s_f, block_p, x_sig),
                 (
                     G_cb,
                     dA_cs,
@@ -1605,18 +1668,19 @@ class _MambaSSDScan(torch.autograd.Function):
                     "BLOCK_L": block_l_f,
                     "BLOCK_S": block_s_f,
                     "BLOCK_P": block_p,
+                    "MATMUL_MODE": matmul_mode_code,
                     "num_warps": 4,
                 },
                 device_index=dev_idx,
                 tensor_count=7,
             )
         else:
-            M = torch.empty((batch, chunks, heads, chunk_size, chunk_size), device=x.device, dtype=torch.float32)
+            M = torch.empty((batch, chunks, heads, chunk_size, chunk_size), device=x.device, dtype=gemm_dtype)
             num_m = chunk_size // block_m
             launch_triton_fast(
                 _build_decay_mask_kernel,
                 (batch, chunks, heads * num_m * num_m),
-                (chunk_size, hpg, block_m),
+                (gemm_dtype, chunk_size, hpg, block_m),
                 (
                     G_cb,
                     dA_cs,
@@ -1640,7 +1704,7 @@ class _MambaSSDScan(torch.autograd.Function):
                 device_index=dev_idx,
                 tensor_count=3,
             )
-            y_diag = torch.bmm(M.view(bch, chunk_size, chunk_size), u_h.view(bch, chunk_size, head_dim)).view(
+            y_diag = _bmm_out_fp32(M.view(bch, chunk_size, chunk_size), u_h.view(bch, chunk_size, head_dim)).view(
                 batch, chunks, heads, chunk_size, head_dim
             )
             del M
@@ -1648,7 +1712,7 @@ class _MambaSSDScan(torch.autograd.Function):
             launch_triton_fast(
                 _combine_y_kernel,
                 (batch, chunks, heads * (chunk_size // block_l)),
-                (x_c.dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig),
+                (x_c.dtype, gemm_dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig),
                 (
                     y_diag,
                     y_off_noexp,
@@ -1689,6 +1753,7 @@ class _MambaSSDScan(torch.autograd.Function):
 
         ctx.save_for_backward(x_c, dt_c, A_c, D_c, dA_cs, B_g, C_g, G_cb, u_h, u_dec_g, prev_states_g, y_off_noexp)
         ctx.chunk_size = chunk_size
+        ctx.matmul_mode = matmul_mode
         ctx.has_init = initial_states is not None
         ctx.in_dtypes = (
             x.dtype,
@@ -1702,12 +1767,15 @@ class _MambaSSDScan(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy, dfinal_state):
-        with torch.amp.autocast("cuda", enabled=False):
-            return _MambaSSDScan._backward_fp32(ctx, dy, dfinal_state)
+        matmul_mode = ctx.matmul_mode
+        with torch.amp.autocast("cuda", enabled=False), _scoped_tf32(matmul_mode == "tf32"):
+            return _MambaSSDScan._backward_impl(ctx, dy, dfinal_state, matmul_mode)
 
     @staticmethod
-    def _backward_fp32(ctx, dy, dfinal_state):
+    def _backward_impl(ctx, dy, dfinal_state, matmul_mode: str):
         x_c, dt_c, A_c, D_c, dA_cs, B_g, C_g, G_cb, u_h, u_dec_g, prev_states_g, y_off_noexp = ctx.saved_tensors
+        gemm_dtype = torch.bfloat16 if matmul_mode == "bf16" else torch.float32
+        matmul_mode_code = _MATMUL_MODE_CODE[matmul_mode]
         chunk_size = ctx.chunk_size
         batch, length, heads, head_dim = x_c.shape
         groups, state_size = B_g.shape[2], B_g.shape[4]
@@ -1731,9 +1799,9 @@ class _MambaSSDScan(torch.autograd.Function):
         x_sig = _stride_sig(x_c)
         dy_sig = _stride_sig(dy_c)
         dt_sig = _stride_sig(dt_c)
-        dy_h = torch.empty((batch, chunks, heads, chunk_size, head_dim), device=x_c.device, dtype=torch.float32)
+        dy_h = torch.empty((batch, chunks, heads, chunk_size, head_dim), device=x_c.device, dtype=gemm_dtype)
         dy_exp_g = torch.empty(
-            (batch, chunks, groups, chunk_size, hpg, head_dim), device=x_c.device, dtype=torch.float32
+            (batch, chunks, groups, chunk_size, hpg, head_dim), device=x_c.device, dtype=gemm_dtype
         )
         ddA_yoff = torch.empty((batch, heads, chunks, chunk_size), device=x_c.device, dtype=torch.float32)
         num_lb = chunk_size // block_l
@@ -1741,7 +1809,7 @@ class _MambaSSDScan(torch.autograd.Function):
         launch_triton_fast(
             _prep_bwd_dy_kernel,
             (batch, chunks, heads * num_lb),
-            (dy_c.dtype, x_c.dtype, head_dim, chunk_size, hpg, block_l, block_p, dy_sig, x_sig),
+            (dy_c.dtype, x_c.dtype, gemm_dtype, head_dim, chunk_size, hpg, block_l, block_p, dy_sig, x_sig),
             (
                 dy_c,
                 x_c,
@@ -1798,7 +1866,7 @@ class _MambaSSDScan(torch.autograd.Function):
         dD = dD_parts.sum(dim=(0, 2, 3))
 
         dy_exp_3d = dy_exp_g.view(bcg, chunk_size, hpg * head_dim)
-        dprev_g = torch.bmm(C_g_3d.transpose(1, 2), dy_exp_3d).view(
+        dprev_g = _bmm_out_fp32(C_g_3d.transpose(1, 2), dy_exp_3d).view(
             batch, chunks, groups, state_size, hpg, head_dim
         )
 
@@ -1810,7 +1878,7 @@ class _MambaSSDScan(torch.autograd.Function):
         launch_triton_fast(
             _state_passing_bwd_kernel,
             (batch, heads, num_nb),
-            (dfinal_c.dtype, has_dfinal, ctx.has_init, state_size, head_dim, chunk_size, hpg, block_n_sp, block_p),
+            (dfinal_c.dtype, gemm_dtype, has_dfinal, ctx.has_init, state_size, head_dim, chunk_size, hpg, block_n_sp, block_p),
             (
                 dprev_g,
                 prev_states_g,
@@ -1818,7 +1886,7 @@ class _MambaSSDScan(torch.autograd.Function):
                 dfinal_c,
                 dstates_g,
                 ddA_end_parts,
-                dinit if dinit is not None else dstates_g,
+                dinit if dinit is not None else dprev_g,
                 chunks,
                 state_size,
                 head_dim,
@@ -1860,18 +1928,20 @@ class _MambaSSDScan(torch.autograd.Function):
         del dprev_g
 
         dstates_3d = dstates_g.view(bcg, state_size, hpg * head_dim)
-        du_state_noexp = torch.bmm(B_g_3d, dstates_3d).view(batch, chunks, groups, chunk_size, hpg, head_dim)
+        du_state_noexp = torch.bmm(B_g_3d, dstates_3d).view(
+            batch, chunks, groups, chunk_size, hpg, head_dim
+        )
 
         num_lm = chunk_size // block_m
         dy_h_3d = dy_h.view(bch, chunk_size, head_dim)
         use_fused_diag = chunk_size >= 16 and head_dim >= 16
         du_diag = None
         if not use_fused_diag:
-            M = torch.empty((batch, chunks, heads, chunk_size, chunk_size), device=x_c.device, dtype=torch.float32)
+            M = torch.empty((batch, chunks, heads, chunk_size, chunk_size), device=x_c.device, dtype=gemm_dtype)
             launch_triton_fast(
                 _build_decay_mask_kernel,
                 (batch, chunks, heads * num_lm * num_lm),
-                (chunk_size, hpg, block_m),
+                (gemm_dtype, chunk_size, hpg, block_m),
                 (
                     G_cb,
                     dA_cs,
@@ -1895,7 +1965,7 @@ class _MambaSSDScan(torch.autograd.Function):
                 device_index=dev_idx,
                 tensor_count=3,
             )
-            du_diag = torch.bmm(M.view(bch, chunk_size, chunk_size).transpose(1, 2), dy_h_3d).view(
+            du_diag = _bmm_out_fp32(M.view(bch, chunk_size, chunk_size).transpose(1, 2), dy_h_3d).view(
                 batch, chunks, heads, chunk_size, head_dim
             )
             del M
@@ -1909,7 +1979,7 @@ class _MambaSSDScan(torch.autograd.Function):
         launch_triton_fast(
             _dM_to_dCB_ddA_kernel,
             (batch, chunks, groups * num_lm * num_lm),
-            (chunk_size, hpg, block_m),
+            (gemm_dtype, chunk_size, hpg, block_m),
             (
                 dM_raw,
                 G_cb,
@@ -1965,7 +2035,7 @@ class _MambaSSDScan(torch.autograd.Function):
         launch_triton_fast(
             _unpack_dbc_kernel,
             (batch, chunks, groups * (chunk_size // block_l)),
-            (b_dt, c_dt, state_size, chunk_size, block_l, block_n),
+            (gemm_dtype, b_dt, c_dt, state_size, chunk_size, block_l, block_n),
             (
                 dB_g_5d,
                 dC_g_5d,
@@ -2002,6 +2072,8 @@ class _MambaSSDScan(torch.autograd.Function):
                     dy_c.dtype,
                     dt_c.dtype,
                     dx.dtype,
+                    gemm_dtype,
+                    matmul_mode_code,
                     head_dim,
                     chunk_size,
                     hpg,
@@ -2071,6 +2143,7 @@ class _MambaSSDScan(torch.autograd.Function):
                     "BLOCK_S": block_s_f,
                     "BLOCK_L": block_l_f,
                     "BLOCK_P": block_p,
+                    "MATMUL_MODE": matmul_mode_code,
                     "num_warps": 4,
                 },
                 device_index=dev_idx,
@@ -2081,7 +2154,7 @@ class _MambaSSDScan(torch.autograd.Function):
             launch_triton_fast(
                 _bwd_dx_state_ddA_kernel,
                 (batch, chunks, heads * num_lb),
-                (x_c.dtype, dy_c.dtype, dt_c.dtype, dx.dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig, dy_sig, dt_sig),
+                (x_c.dtype, dy_c.dtype, dt_c.dtype, dx.dtype, gemm_dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig, dy_sig, dt_sig),
                 (
                     du_diag,
                     du_state_noexp,
