@@ -23,8 +23,8 @@ _ROUND_FP16 = 2
 
 
 def uses_nemotron_fused_gated_norm() -> bool:
-    """Whether the fused Triton grouped gated RMSNorm is opted in for Nemotron-H Mamba layers."""
-    return env_flag("HALO_NEMOTRON_FUSED_GATED_NORM", False)
+    """Whether the fused Triton grouped gated RMSNorm is enabled for Nemotron-H Mamba layers (default on)."""
+    return env_flag("HALO_NEMOTRON_FUSED_GATED_NORM", True)
 
 
 def _resolve_round_mode(dtype: torch.dtype) -> int:

@@ -22,8 +22,8 @@ _MAX_STATE_SIZE = 256
 
 
 def uses_mamba_ssd_kernel() -> bool:
-    """Whether the independent exact-fp32 Mamba-2 SSD CUDA kernel is opted in."""
-    return env_flag("HALO_MAMBA_SSD_KERNEL", False)
+    """Whether the independent exact-fp32 Mamba-2 SSD CUDA kernel is enabled (default on)."""
+    return env_flag("HALO_MAMBA_SSD_KERNEL", True)
 
 
 def validate_mamba_ssd_inputs(

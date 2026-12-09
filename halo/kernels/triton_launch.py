@@ -17,8 +17,8 @@ _get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
 def uses_fast_triton_launch() -> bool:
-    """Whether hot Triton kernels bypass Python JITFunction dispatch once compiled."""
-    return env_flag("HALO_FAST_TRITON_LAUNCH", False)
+    """Whether hot Triton kernels bypass Python JITFunction dispatch once compiled (default on)."""
+    return env_flag("HALO_FAST_TRITON_LAUNCH", True)
 
 
 def clear_triton_launch_cache() -> None:

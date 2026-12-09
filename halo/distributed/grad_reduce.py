@@ -18,7 +18,7 @@ BUCKET_MAX_BYTES = GRAD_BUCKET_MB * 1024 * 1024
 
 def uses_ep_bucketed_router_sync() -> bool:
     """Whether single-group EP router and replicated grads defer to the post-backward bucketed FP32 all-reduce."""
-    return env_flag("HALO_EP_BUCKETED_ROUTER_SYNC", False)
+    return env_flag("HALO_EP_BUCKETED_ROUTER_SYNC", True)
 # Buckets in flight: after backward the only latency to hide is the sweep's own framing (cat, fp32
 # upcast, scatter-back). Peak transient is this many flat buffers, 3x under ``fp32`` (bf16 flat + upcast).
 BUCKET_MAX_INFLIGHT = 2

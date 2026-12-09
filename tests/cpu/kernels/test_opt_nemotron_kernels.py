@@ -20,7 +20,7 @@ from halo.model_loading.liger.cross_entropy import (
 from halo.models.families.nemotron_h import _document_chunk_scan, apply_nemotron_h_patches
 
 
-def test_opt_in_flags_default_off_and_toggle(monkeypatch):
+def test_opt_in_flags_default_on_and_opt_out(monkeypatch):
     monkeypatch.delenv("HALO_MAMBA_SSD_KERNEL", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_FUSED_GATED_NORM", raising=False)
     monkeypatch.delenv("HALO_FLCE_BOUNDED_FILTER", raising=False)
@@ -28,25 +28,25 @@ def test_opt_in_flags_default_off_and_toggle(monkeypatch):
     monkeypatch.delenv("HALO_EP_BUCKETED_ROUTER_SYNC", raising=False)
     monkeypatch.delenv("HALO_FAST_TRITON_LAUNCH", raising=False)
 
-    assert not uses_mamba_ssd_kernel()
-    assert not uses_nemotron_fused_gated_norm()
-    assert not uses_flce_bounded_filter()
-    assert not uses_ep_bucketed_router_sync()
-    assert not uses_fast_triton_launch()
-    assert resolve_flce_target_chunk_rows() == 2048
-
-    monkeypatch.setenv("HALO_MAMBA_SSD_KERNEL", "1")
-    monkeypatch.setenv("HALO_NEMOTRON_FUSED_GATED_NORM", "1")
-    monkeypatch.setenv("HALO_FLCE_BOUNDED_FILTER", "1")
-    monkeypatch.setenv("HALO_FLCE_TARGET_CHUNK_ROWS", "4096")
-    monkeypatch.setenv("HALO_EP_BUCKETED_ROUTER_SYNC", "1")
-    monkeypatch.setenv("HALO_FAST_TRITON_LAUNCH", "1")
-
     assert uses_mamba_ssd_kernel()
     assert uses_nemotron_fused_gated_norm()
     assert uses_flce_bounded_filter()
     assert uses_ep_bucketed_router_sync()
     assert uses_fast_triton_launch()
+    assert resolve_flce_target_chunk_rows() == 2048
+
+    monkeypatch.setenv("HALO_MAMBA_SSD_KERNEL", "0")
+    monkeypatch.setenv("HALO_NEMOTRON_FUSED_GATED_NORM", "0")
+    monkeypatch.setenv("HALO_FLCE_BOUNDED_FILTER", "0")
+    monkeypatch.setenv("HALO_FLCE_TARGET_CHUNK_ROWS", "4096")
+    monkeypatch.setenv("HALO_EP_BUCKETED_ROUTER_SYNC", "0")
+    monkeypatch.setenv("HALO_FAST_TRITON_LAUNCH", "0")
+
+    assert not uses_mamba_ssd_kernel()
+    assert not uses_nemotron_fused_gated_norm()
+    assert not uses_flce_bounded_filter()
+    assert not uses_ep_bucketed_router_sync()
+    assert not uses_fast_triton_launch()
     assert resolve_flce_target_chunk_rows() == 4096
 
 

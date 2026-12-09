@@ -35,8 +35,8 @@ _UNFILTERABLE_FLCE_FLAGS = frozenset(
 
 
 def uses_flce_bounded_filter() -> bool:
-    """Whether Liger causal-LM FLCE pre-filters ignored rows and targets memory-bounded token chunks."""
-    return env_flag("HALO_FLCE_BOUNDED_FILTER", False)
+    """Whether Liger causal-LM FLCE pre-filters ignored rows and targets memory-bounded token chunks (default on)."""
+    return env_flag("HALO_FLCE_BOUNDED_FILTER", True)
 
 
 def resolve_flce_target_chunk_rows() -> int:
