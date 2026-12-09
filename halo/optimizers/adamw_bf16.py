@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.kernels.triton_launch import launch_triton_fast, uses_fast_triton_launch
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -329,6 +330,76 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
+def _launch_single_tensor_batch(
+    updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None
+) -> None:
+    """Batch all single-tensor (TABLE_SIZE=1) table H2D copies into two pinned transfers, then launch each
+    parameter with the exact same ``_adam_bf16_sr_kernel`` via the cached C-launcher."""
+    count = len(updates)
+    if count == 0:
+        return
+    device = updates[0].tensors[0].device
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
+
+    # Pad index rows to 8 int64s (64 bytes) so every row slice index_gpu[i] is 64-byte aligned;
+    # hparams has 8 float32s (32 bytes), so every hparams_gpu[i] is 32-byte aligned.
+    idx_rows = []
+    hp_rows = []
+    num_progs = []
+    for u in updates:
+        n = u.tensors[0].numel()
+        for tensor in u.tensors:
+            if tensor.numel() != n or not tensor.is_contiguous():
+                raise ValueError(
+                    f"AdamWBF16 steps contiguous, element-aligned local shards: got a {tuple(tensor.shape)} "
+                    f"tensor with strides {tensor.stride()} beside a {n}-element parameter"
+                )
+        idx_rows.append((0, n, u.seed, 0, 0, 0, 0, 0))
+        hp_rows.append(u.hparams)
+        num_progs.append((n + per_program - 1) // per_program)
+
+    index_gpu = torch.tensor(idx_rows, dtype=torch.int64, pin_memory=True).to(device, non_blocking=True)
+    hparams_gpu = torch.tensor(hp_rows, dtype=torch.float32, pin_memory=True).to(device, non_blocking=True)
+    has_gs = grad_scale is not None
+    has_sk = skip is not None
+    gs_dtype = grad_scale.dtype if has_gs else None
+    sk_dtype = skip.dtype if has_sk else None
+
+    for i, u in enumerate(updates):
+        p, grad, exp_avg, exp_avg_sq = u.tensors
+        gs_arg = grad_scale if has_gs else grad
+        sk_arg = skip if has_sk else grad
+        cache_key = (
+            p.dtype,
+            grad.dtype,
+            exp_avg.dtype,
+            exp_avg_sq.dtype,
+            has_gs,
+            gs_dtype if has_gs else grad.dtype,
+            has_sk,
+            sk_dtype if has_sk else grad.dtype,
+            u.divisible,
+        )
+        launch_triton_fast(
+            _adam_bf16_sr_kernel,
+            (num_progs[i],),
+            cache_key,
+            (p, grad, exp_avg, exp_avg_sq, index_gpu[i], hparams_gpu[i], 1, gs_arg, sk_arg),
+            {
+                "HAS_GRAD_SCALE": has_gs,
+                "HAS_SKIP": has_sk,
+                "TABLE_SIZE": 1,
+                "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+                "BLOCK_SIZE": SR_BLOCK_SIZE,
+                "num_warps": _ADAM_NUM_WARPS,
+                "maxnreg": _ADAM_MAX_REGISTERS,
+                **dict(zip(_DIVISIBILITY_FLAGS, u.divisible, strict=True)),
+            },
+            device_index=dev_idx,
+        )
+
+
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     index, hparams, num_programs = _launch_tables(updates)
@@ -434,6 +505,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        single_batch: dict[torch.device, list[_FusedUpdate]] = defaultdict(list)
+        fast_single = uses_fast_triton_launch()
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -454,9 +527,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
                         continue
+                    dev = update.tensors[0].device
+                    if fast_single and _tensors_per_launch(dev) == 1:
+                        single_batch[dev].append(update)
+                        continue
                     launch = pending[update.group_key]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                    if len(launch) == _tensors_per_launch(dev):
                         _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                     continue
@@ -501,6 +578,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
+        for batch in single_batch.values():
+            _launch_single_tensor_batch(batch, grad_scale, skip)
         for launch in pending.values():
             if launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)

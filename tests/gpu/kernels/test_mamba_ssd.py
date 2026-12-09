@@ -29,6 +29,7 @@ from halo.models.families.nemotron_h import (
     apply_nemotron_h_patches,
 )
 from halo.models.head_transform import HeadTransform
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from tests.common.harness import gpu_test_main, record_check
 
 torch.set_float32_matmul_precision("highest")
@@ -482,6 +483,55 @@ def test_bounded_filtered_flce_parity_and_real_batches():
             assert _rel_l2(dwo, dwf) < 3.5e-3
 
 
+def test_fast_triton_launch_bit_exact():
+    """HALO_FAST_TRITON_LAUNCH=1 must be bit-exact vs 0 for Mamba SSD, gated RMSNorm, and AdamWBF16."""
+    torch.manual_seed(321)
+    # 1. AdamWBF16 bit-exact across multiple shapes, decay/no-decay groups, and 2 steps.
+    shapes = ((2688, 128), (128,), (17, 33), (4096, 64))
+    p_ref = [nn.Parameter(torch.randn(s, device="cuda", dtype=torch.bfloat16)) for s in shapes]
+    p_fast = [nn.Parameter(p.detach().clone()) for p in p_ref]
+    names = [f"layer.{i}.weight" for i in range(len(shapes))]
+    opt_ref = AdamWBF16([{"params": p_ref[:2], "param_names": names[:2], "weight_decay": 0.01}, {"params": p_ref[2:], "param_names": names[2:], "weight_decay": 0.0}], lr=1e-4)
+    opt_fast = AdamWBF16([{"params": p_fast[:2], "param_names": names[:2], "weight_decay": 0.01}, {"params": p_fast[2:], "param_names": names[2:], "weight_decay": 0.0}], lr=1e-4)
+    for _step in range(3):
+        grads = [torch.randn_like(p) * 0.1 for p in p_ref]
+        for p, g in zip(p_ref, grads, strict=True):
+            p.grad = g.clone()
+        for p, g in zip(p_fast, grads, strict=True):
+            p.grad = g.clone()
+        with _env(HALO_FAST_TRITON_LAUNCH="0"):
+            opt_ref.step()
+        with _env(HALO_FAST_TRITON_LAUNCH="1"):
+            opt_fast.step()
+        for pr, pf in zip(p_ref, p_fast, strict=True):
+            assert torch.equal(pr.data, pf.data), "AdamWBF16 fast launch diverged on weight"
+            assert torch.equal(opt_ref.state[pr]["exp_avg"], opt_fast.state[pf]["exp_avg"])
+            assert torch.equal(opt_ref.state[pr]["exp_avg_sq"], opt_fast.state[pf]["exp_avg_sq"])
+
+    # 2. Mamba SSD + gated RMSNorm bit-exact (including non-contiguous sliced views).
+    buf = torch.randn(1, 256, 4096 + 2 * 1024, device="cuda", dtype=torch.bfloat16)
+    x_view = buf[:, :, :4096].view(1, 256, 64, 64)
+    B_view = buf[:, :, 4096 : 4096 + 1024].view(1, 256, 8, 128)
+    C_view = buf[:, :, 4096 + 1024 :].view(1, 256, 8, 128)
+    dt = torch.randn(1, 256, 64, device="cuda", dtype=torch.bfloat16)
+    A = -torch.ones(64, device="cuda", dtype=torch.float32)
+    D = torch.ones(64, device="cuda", dtype=torch.float32)
+    dt_bias = torch.zeros(64, device="cuda", dtype=torch.float32)
+    dy = torch.randn(1, 256, 64, 64, device="cuda", dtype=torch.float32)
+
+    outs = []
+    for flag in ("0", "1", "1"):
+        in_t = [t.detach().requires_grad_(True) for t in (x_view, dt, A, B_view, C_view, D, dt_bias)]
+        with _env(HALO_FAST_TRITON_LAUNCH=flag), torch.amp.autocast("cuda", enabled=False):
+            y, _ = mamba_ssd_chunk_scan(in_t[0], in_t[1], in_t[2], in_t[3], in_t[4], 128, in_t[5], in_t[6], None, True, _DT_LIMIT)
+            y.backward(dy)
+        outs.append((y.detach(), [t.grad.detach() for t in in_t]))
+    for idx in (1, 2):
+        assert torch.equal(outs[idx][0], outs[0][0]), "Mamba SSD fast launch output diverged"
+        for g_opt, g_ref in zip(outs[idx][1], outs[0][1], strict=True):
+            assert torch.equal(g_opt, g_ref), "Mamba SSD fast launch grad diverged"
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba_ssd", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -490,6 +540,7 @@ def run(ctx) -> dict:
     record_check(checks, "mamba_ssd_warmup_and_loud_failures", test_mamba_ssd_warmup_and_loud_failures)
     record_check(checks, "gated_rms_norm_all_dtypes_and_warmup", test_gated_rms_norm_all_dtypes_and_warmup)
     record_check(checks, "bounded_filtered_flce_parity_and_real_batches", test_bounded_filtered_flce_parity_and_real_batches)
+    record_check(checks, "fast_triton_launch_bit_exact", test_fast_triton_launch_bit_exact)
     return {"checks": checks}
 
 

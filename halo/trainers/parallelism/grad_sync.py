@@ -15,7 +15,7 @@ from halo.distributed.fsdp import (
     fsdp2_param_groups,
     reject_unfinished_fsdp2_backward,
 )
-from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
+from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed, uses_ep_bucketed_router_sync
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.runtime.ranks import is_global_main_process
@@ -56,6 +56,29 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
         return False
     setattr(trainer, marker_attr, (state, state.global_step))
     return True
+
+
+def _cached_dp_averaged_params(host, world_params: list[nn.Parameter]) -> list[nn.Parameter]:
+    """Deduplicated EP router and replicated trainable params, invalidated whenever FSDP re-wraps."""
+    top_model = host._top_level_model()
+    ep_ids = host._get_ep_param_ids()
+    cache_key = (id(top_model), id(ep_ids))
+    cached = getattr(host, "_dp_averaged_params_cache", None)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
+    if hasattr(host, "_ep_layers"):
+        seen: set[int] = set()
+        params: list[nn.Parameter] = []
+        for layer in host._ep_layers():
+            for param in layer.dp_averaged_trainable_params():
+                pid = id(param)
+                if pid not in seen:
+                    seen.add(pid)
+                    params.append(param)
+    else:
+        params = [p for p in world_params if id(p) in ep_ids]
+    host._dp_averaged_params_cache = (cache_key, params)
+    return params
 
 
 class GradientSyncMixin:
@@ -182,6 +205,16 @@ class GradientSyncMixin:
             # grads train with.
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
+            if uses_ep_bucketed_router_sync() and ep_cfg.uses_backward_grad_hooks and ep_cfg.has_grad_sync_peers:
+                dp_params = _cached_dp_averaged_params(self, world_params)
+                dp_grads = [p.grad for p in agree_grad_presence(dp_params, ep_cfg.dp_scope_group)]
+                reduce_grads_bucketed(
+                    dp_grads,
+                    op=dist.ReduceOp.SUM,
+                    divisor=ep_cfg.stage_world_size,
+                    group=ep_cfg.dp_scope_group,
+                    fp32=fp32,
+                )
             return
 
         if replica_group is not None:
@@ -213,12 +246,17 @@ class GradientSyncMixin:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
         (``is_deferred_dp``: replica-group AVG)."""
+        top_model = self._top_level_model()
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
+        cache_key = (id(top_model), id(expert_ids), id(ep_ids), ep_cfg.is_deferred_dp)
+        cached = getattr(self, "_deferred_params_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        for name, param in top_model.named_parameters():
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
@@ -235,7 +273,9 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        result = (expert_params, world_params, replica_params)
+        self._deferred_params_cache = (cache_key, result)
+        return result
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad

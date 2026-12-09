@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.kernels.triton_launch import launch_triton_fast
 
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
 _MAX_GROUP_SIZE = 4096
@@ -64,7 +65,7 @@ def validate_gated_rms_norm_inputs(
         raise ValueError(f"fused_gated_rms_norm unsupported gate.dtype={gate.dtype}.")
 
 
-@triton.jit(do_not_specialize=["n_rows", "stride_x", "stride_g", "stride_o", "eps"])
+@triton.jit(do_not_specialize=["n_rows", "eps"])
 def _gated_rms_norm_fwd_kernel(
     x_ptr,
     gate_ptr,
@@ -111,7 +112,7 @@ def _gated_rms_norm_fwd_kernel(
     tl.store(out_ptr + row * stride_o + col_off + offs, x_norm * w, mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "stride_dy", "stride_x", "stride_g", "stride_dx", "stride_dg"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _gated_rms_norm_bwd_kernel(
     dy_ptr,
     x_ptr,
@@ -231,23 +232,35 @@ class _FusedGroupedGatedRMSNorm(torch.autograd.Function):
         block_g = triton.next_power_of_2(group_size)
 
         if n_rows > 0:
-            _gated_rms_norm_fwd_kernel[(n_rows * n_groups,)](
-                x2,
-                g2,
-                weight,
-                out,
-                rstd,
-                n_rows,
-                x2.stride(0),
-                g2.stride(0),
-                out.stride(0),
-                eps,
-                HAS_GATE=has_gate,
-                ROUND_MODE=round_mode,
-                N_GROUPS=n_groups,
-                GROUP_SIZE=group_size,
-                BLOCK_G=block_g,
-                num_warps=4,
+            dev_idx = hidden_states.device.index if hidden_states.device.index is not None else torch.cuda.current_device()
+            launch_triton_fast(
+                _gated_rms_norm_fwd_kernel,
+                (n_rows * n_groups,),
+                (
+                    x2.dtype,
+                    g2.dtype,
+                    weight.dtype,
+                    out.dtype,
+                    has_gate,
+                    round_mode,
+                    n_groups,
+                    group_size,
+                    block_g,
+                    (x2.stride(0) & 15) == 0,
+                    (g2.stride(0) & 15) == 0,
+                    (out.stride(0) & 15) == 0,
+                ),
+                (x2, g2, weight, out, rstd, n_rows, x2.stride(0), g2.stride(0), out.stride(0), eps),
+                {
+                    "HAS_GATE": has_gate,
+                    "ROUND_MODE": round_mode,
+                    "N_GROUPS": n_groups,
+                    "GROUP_SIZE": group_size,
+                    "BLOCK_G": block_g,
+                    "num_warps": 4,
+                },
+                device_index=dev_idx,
+                tensor_count=5,
             )
 
         ctx.save_for_backward(x2, g2 if has_gate else None, weight, rstd)
@@ -279,29 +292,58 @@ class _FusedGroupedGatedRMSNorm(torch.autograd.Function):
         block_g = triton.next_power_of_2(ctx.group_size)
 
         if n_rows > 0:
-            _gated_rms_norm_bwd_kernel[(ctx.n_groups, _BWD_NUM_SPLITS)](
-                dy2,
-                x2,
-                g2 if ctx.has_gate else x2,
-                weight,
-                rstd,
-                dx,
-                dg,
-                dw_part,
-                n_rows,
-                dy2.stride(0),
-                x2.stride(0),
-                g2.stride(0) if ctx.has_gate else x2.stride(0),
-                dx.stride(0),
-                dg.stride(0),
-                HAS_GATE=ctx.has_gate,
-                ROUND_MODE=ctx.round_mode,
-                OUT_ROUND_MODE=ctx.out_round_mode,
-                N_GROUPS=ctx.n_groups,
-                GROUP_SIZE=ctx.group_size,
-                BLOCK_G=block_g,
-                NUM_SPLITS=_BWD_NUM_SPLITS,
-                num_warps=4,
+            g_arg = g2 if ctx.has_gate else x2
+            dev_idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
+            launch_triton_fast(
+                _gated_rms_norm_bwd_kernel,
+                (ctx.n_groups, _BWD_NUM_SPLITS),
+                (
+                    dy2.dtype,
+                    x2.dtype,
+                    g_arg.dtype,
+                    weight.dtype,
+                    dx.dtype,
+                    dg.dtype,
+                    ctx.has_gate,
+                    ctx.round_mode,
+                    ctx.out_round_mode,
+                    ctx.n_groups,
+                    ctx.group_size,
+                    block_g,
+                    (dy2.stride(0) & 15) == 0,
+                    (x2.stride(0) & 15) == 0,
+                    (g_arg.stride(0) & 15) == 0,
+                    (dx.stride(0) & 15) == 0,
+                    (dg.stride(0) & 15) == 0,
+                ),
+                (
+                    dy2,
+                    x2,
+                    g_arg,
+                    weight,
+                    rstd,
+                    dx,
+                    dg,
+                    dw_part,
+                    n_rows,
+                    dy2.stride(0),
+                    x2.stride(0),
+                    g_arg.stride(0),
+                    dx.stride(0),
+                    dg.stride(0),
+                ),
+                {
+                    "HAS_GATE": ctx.has_gate,
+                    "ROUND_MODE": ctx.round_mode,
+                    "OUT_ROUND_MODE": ctx.out_round_mode,
+                    "N_GROUPS": ctx.n_groups,
+                    "GROUP_SIZE": ctx.group_size,
+                    "BLOCK_G": block_g,
+                    "NUM_SPLITS": _BWD_NUM_SPLITS,
+                    "num_warps": 4,
+                },
+                device_index=dev_idx,
+                tensor_count=8,
             )
 
         dw = dw_part.sum(dim=0).to(weight.dtype)

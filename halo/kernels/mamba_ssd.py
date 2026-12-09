@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.kernels.triton_launch import launch_triton_fast
 
 _SUPPORTED_INPUT_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
 _MIN_CHUNK_SIZE = 8
@@ -87,33 +88,7 @@ def validate_mamba_ssd_inputs(
             )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "T",
-        "stride_x_b",
-        "stride_x_t",
-        "stride_x_h",
-        "stride_x_p",
-        "stride_dt_b",
-        "stride_dt_t",
-        "stride_dt_h",
-        "stride_da_b",
-        "stride_da_h",
-        "stride_da_c",
-        "stride_da_l",
-        "stride_uh_b",
-        "stride_uh_c",
-        "stride_uh_h",
-        "stride_uh_l",
-        "stride_uh_p",
-        "stride_ud_b",
-        "stride_ud_c",
-        "stride_ud_g",
-        "stride_ud_l",
-        "stride_ud_q",
-        "stride_ud_p",
-    ]
-)
+@triton.jit(do_not_specialize=["T"])
 def _prep_fwd_kernel(
     x_ptr,
     dt_ptr,
@@ -225,24 +200,7 @@ def _prep_fwd_kernel(
         )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "T",
-        "stride_B_b",
-        "stride_B_t",
-        "stride_B_g",
-        "stride_B_n",
-        "stride_C_b",
-        "stride_C_t",
-        "stride_C_g",
-        "stride_C_n",
-        "stride_Bg_b",
-        "stride_Bg_c",
-        "stride_Bg_g",
-        "stride_Bg_l",
-        "stride_Bg_n",
-    ]
-)
+@triton.jit(do_not_specialize=["T"])
 def _pack_bc_kernel(
     B_ptr,
     C_ptr,
@@ -303,20 +261,7 @@ def _pack_bc_kernel(
     tl.store(Cg_ptr + dst, c_tile, mask=mask_n[None, :])
 
 
-@triton.jit(
-    do_not_specialize=[
-        "T",
-        "stride_Bg_b",
-        "stride_Bg_c",
-        "stride_Bg_g",
-        "stride_Bg_l",
-        "stride_Bg_n",
-        "stride_B_b",
-        "stride_B_t",
-        "stride_B_g",
-        "stride_B_n",
-    ]
-)
+@triton.jit(do_not_specialize=["T"])
 def _unpack_dbc_kernel(
     dBg_ptr,
     dCg_ptr,
@@ -363,29 +308,7 @@ def _unpack_dbc_kernel(
     tl.store(dC_ptr + dst, tl.load(dCg_ptr + src, mask=mask, other=0.0), mask=mask)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "C_chunks",
-        "stride_st_b",
-        "stride_st_c",
-        "stride_st_g",
-        "stride_st_n",
-        "stride_st_q",
-        "stride_st_p",
-        "stride_da_b",
-        "stride_da_h",
-        "stride_da_c",
-        "stride_da_l",
-        "stride_in_b",
-        "stride_in_h",
-        "stride_in_p",
-        "stride_in_n",
-        "stride_fs_b",
-        "stride_fs_h",
-        "stride_fs_p",
-        "stride_fs_n",
-    ]
-)
+@triton.jit(do_not_specialize=["C_chunks", "stride_in_b", "stride_in_h", "stride_in_p", "stride_in_n"])
 def _state_passing_fwd_kernel(
     states_ptr,
     dA_cs_ptr,
@@ -395,7 +318,6 @@ def _state_passing_fwd_kernel(
     C_chunks,
     N,
     P,
-    HAS_INIT: tl.constexpr,
     stride_st_b,
     stride_st_c,
     stride_st_g,
@@ -414,6 +336,7 @@ def _state_passing_fwd_kernel(
     stride_fs_h,
     stride_fs_p,
     stride_fs_n,
+    HAS_INIT: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
     HPG: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -470,24 +393,7 @@ def _state_passing_fwd_kernel(
     )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_G_b",
-        "stride_G_c",
-        "stride_G_g",
-        "stride_G_l",
-        "stride_G_s",
-        "stride_da_b",
-        "stride_da_h",
-        "stride_da_c",
-        "stride_da_l",
-        "stride_M_b",
-        "stride_M_c",
-        "stride_M_h",
-        "stride_M_l",
-        "stride_M_s",
-    ]
-)
+@triton.jit
 def _build_decay_mask_kernel(
     G_cb_ptr,
     dA_cs_ptr,
@@ -555,34 +461,7 @@ def _build_decay_mask_kernel(
     tl.store(m_ptrs, m_tile)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "T",
-        "stride_yd_b",
-        "stride_yd_c",
-        "stride_yd_h",
-        "stride_yd_l",
-        "stride_yd_p",
-        "stride_yo_b",
-        "stride_yo_c",
-        "stride_yo_g",
-        "stride_yo_l",
-        "stride_yo_q",
-        "stride_yo_p",
-        "stride_da_b",
-        "stride_da_h",
-        "stride_da_c",
-        "stride_da_l",
-        "stride_x_b",
-        "stride_x_t",
-        "stride_x_h",
-        "stride_x_p",
-        "stride_y_b",
-        "stride_y_t",
-        "stride_y_h",
-        "stride_y_p",
-    ]
-)
+@triton.jit(do_not_specialize=["T"])
 def _combine_y_kernel(
     y_diag_ptr,
     y_off_ptr,
@@ -676,48 +555,113 @@ def _combine_y_kernel(
     )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "T",
-        "stride_dy_b",
-        "stride_dy_t",
-        "stride_dy_h",
-        "stride_dy_p",
-        "stride_x_b",
-        "stride_x_t",
-        "stride_x_h",
-        "stride_x_p",
-        "stride_yo_b",
-        "stride_yo_c",
-        "stride_yo_g",
-        "stride_yo_l",
-        "stride_yo_q",
-        "stride_yo_p",
-        "stride_da_b",
-        "stride_da_h",
-        "stride_da_c",
-        "stride_da_l",
-        "stride_dyh_b",
-        "stride_dyh_c",
-        "stride_dyh_h",
-        "stride_dyh_l",
-        "stride_dyh_p",
-        "stride_dyeg_b",
-        "stride_dyeg_c",
-        "stride_dyeg_g",
-        "stride_dyeg_l",
-        "stride_dyeg_q",
-        "stride_dyeg_p",
-        "stride_ddao_b",
-        "stride_ddao_h",
-        "stride_ddao_c",
-        "stride_ddao_l",
-        "stride_dDp_b",
-        "stride_dDp_h",
-        "stride_dDp_c",
-        "stride_dDp_l",
-    ]
-)
+@triton.jit(do_not_specialize=["T"])
+def _fused_y_diag_combine_kernel(
+    G_cb_ptr,
+    dA_cs_ptr,
+    u_ptr,
+    y_off_ptr,
+    x_ptr,
+    D_ptr,
+    y_ptr,
+    T,
+    P,
+    stride_g_b,
+    stride_g_c,
+    stride_g_g,
+    stride_g_l,
+    stride_g_s,
+    stride_da_b,
+    stride_da_h,
+    stride_da_c,
+    stride_da_l,
+    stride_u_b,
+    stride_u_c,
+    stride_u_h,
+    stride_u_s,
+    stride_u_p,
+    stride_yo_b,
+    stride_yo_c,
+    stride_yo_g,
+    stride_yo_l,
+    stride_yo_q,
+    stride_yo_p,
+    stride_x_b,
+    stride_x_t,
+    stride_x_h,
+    stride_x_p,
+    stride_y_b,
+    stride_y_t,
+    stride_y_h,
+    stride_y_p,
+    CHUNK_SIZE: tl.constexpr,
+    HPG: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """Fused lower-triangular exact-IEEE-FP32 ``M @ u + y_off * exp(dA_cs) + D * x`` without materializing ``M``."""
+    pid_b = tl.program_id(0).to(tl.int64)
+    pid_c = tl.program_id(1).to(tl.int64)
+    pid_hl = tl.program_id(2).to(tl.int64)
+    num_lb = CHUNK_SIZE // BLOCK_L
+    pid_h = pid_hl // num_lb
+    pid_lb = pid_hl % num_lb
+    pid_g = pid_h // HPG
+    pid_q = pid_h % HPG
+
+    offs_l = pid_lb * BLOCK_L + tl.arange(0, BLOCK_L).to(tl.int64)
+    offs_p = tl.arange(0, BLOCK_P).to(tl.int64)
+    mask_p = offs_p < P
+
+    da_base = dA_cs_ptr + pid_b * stride_da_b + pid_h * stride_da_h + pid_c * stride_da_c
+    da_l = tl.load(da_base + offs_l * stride_da_l).to(tl.float64)
+
+    g_base = G_cb_ptr + pid_b * stride_g_b + pid_c * stride_g_c + pid_g * stride_g_g + offs_l[:, None] * stride_g_l
+    u_base = u_ptr + pid_b * stride_u_b + pid_c * stride_u_c + pid_h * stride_u_h + offs_p[None, :] * stride_u_p
+
+    acc = tl.zeros((BLOCK_L, BLOCK_P), dtype=tl.float32)
+    l_end = (pid_lb + 1) * BLOCK_L
+    for s0 in range(0, l_end, BLOCK_S):
+        offs_s = s0 + tl.arange(0, BLOCK_S).to(tl.int64)
+        da_s = tl.load(da_base + offs_s * stride_da_l).to(tl.float64)
+        g_tile = tl.load(g_base + offs_s[None, :] * stride_g_s).to(tl.float32)
+        lower = offs_l[:, None] >= offs_s[None, :]
+        m_tile = tl.where(lower, g_tile * tl.exp(tl.minimum((da_l[:, None] - da_s[None, :]).to(tl.float32), 0.0)), 0.0)
+        u_tile = tl.load(u_base + offs_s[:, None] * stride_u_s, mask=mask_p[None, :], other=0.0).to(tl.float32)
+        acc = tl.dot(m_tile, u_tile, acc=acc, input_precision="ieee")
+
+    t = pid_c * CHUNK_SIZE + offs_l
+    mask_t = t < T
+    mask = mask_t[:, None] & mask_p[None, :]
+
+    yo = tl.load(
+        y_off_ptr
+        + pid_b * stride_yo_b
+        + pid_c * stride_yo_c
+        + pid_g * stride_yo_g
+        + offs_l[:, None] * stride_yo_l
+        + pid_q * stride_yo_q
+        + offs_p[None, :] * stride_yo_p,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    xv = tl.load(
+        x_ptr + pid_b * stride_x_b + t[:, None] * stride_x_t + pid_h * stride_x_h + offs_p[None, :] * stride_x_p,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    d_val = tl.load(D_ptr + pid_h).to(tl.float32)
+
+    out = acc + yo * tl.exp(da_l.to(tl.float32))[:, None] + d_val * xv
+    tl.store(
+        y_ptr + pid_b * stride_y_b + t[:, None] * stride_y_t + pid_h * stride_y_h + offs_p[None, :] * stride_y_p,
+        out,
+        mask=mask,
+    )
+
+
+@triton.jit(do_not_specialize=["T", "stride_dDp_b", "stride_dDp_h", "stride_dDp_c", "stride_dDp_l"])
 def _prep_bwd_dy_kernel(
     dy_ptr,
     x_ptr,
@@ -851,16 +795,6 @@ def _prep_bwd_dy_kernel(
 @triton.jit(
     do_not_specialize=[
         "C_chunks",
-        "stride_st_b",
-        "stride_st_c",
-        "stride_st_g",
-        "stride_st_n",
-        "stride_st_q",
-        "stride_st_p",
-        "stride_da_b",
-        "stride_da_h",
-        "stride_da_c",
-        "stride_da_l",
         "stride_df_b",
         "stride_df_h",
         "stride_df_p",
@@ -886,8 +820,6 @@ def _state_passing_bwd_kernel(
     C_chunks,
     N,
     P,
-    HAS_DFINAL: tl.constexpr,
-    HAS_DINIT: tl.constexpr,
     stride_st_b,
     stride_st_c,
     stride_st_g,
@@ -910,6 +842,8 @@ def _state_passing_bwd_kernel(
     stride_di_h,
     stride_di_p,
     stride_di_n,
+    HAS_DFINAL: tl.constexpr,
+    HAS_DINIT: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
     HPG: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -972,34 +906,7 @@ def _state_passing_bwd_kernel(
         )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_dM_b",
-        "stride_dM_c",
-        "stride_dM_h",
-        "stride_dM_l",
-        "stride_dM_s",
-        "stride_G_b",
-        "stride_G_c",
-        "stride_G_g",
-        "stride_G_l",
-        "stride_G_s",
-        "stride_da_b",
-        "stride_da_h",
-        "stride_da_c",
-        "stride_da_l",
-        "stride_dr_b",
-        "stride_dr_h",
-        "stride_dr_c",
-        "stride_dr_l",
-        "stride_dr_sb",
-        "stride_dc_b",
-        "stride_dc_h",
-        "stride_dc_c",
-        "stride_dc_s",
-        "stride_dc_lb",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_dr_b", "stride_dr_h", "stride_dr_c", "stride_dr_l", "stride_dr_sb", "stride_dc_b", "stride_dc_h", "stride_dc_c", "stride_dc_s", "stride_dc_lb"])
 def _dM_to_dCB_ddA_kernel(
     dM_raw_ptr,
     G_cb_ptr,
@@ -1126,44 +1033,7 @@ def _dM_to_dCB_ddA_kernel(
     tl.store(dCB_g_ptr + g_off, dCB_acc)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "T",
-        "stride_dud_b",
-        "stride_dud_c",
-        "stride_dud_h",
-        "stride_dud_l",
-        "stride_dud_p",
-        "stride_dus_b",
-        "stride_dus_c",
-        "stride_dus_g",
-        "stride_dus_l",
-        "stride_dus_q",
-        "stride_dus_p",
-        "stride_x_b",
-        "stride_x_t",
-        "stride_x_h",
-        "stride_x_p",
-        "stride_dy_b",
-        "stride_dy_t",
-        "stride_dy_h",
-        "stride_dy_p",
-        "stride_dt_b",
-        "stride_dt_t",
-        "stride_dt_h",
-        "stride_da_b",
-        "stride_da_h",
-        "stride_da_c",
-        "stride_da_l",
-        "stride_dx_b",
-        "stride_dx_t",
-        "stride_dx_h",
-        "stride_dx_p",
-        "stride_ddt_b",
-        "stride_ddt_t",
-        "stride_ddt_h",
-    ]
-)
+@triton.jit(do_not_specialize=["T"])
 def _bwd_dx_state_ddA_kernel(
     du_diag_ptr,
     du_state_ptr,
@@ -1296,27 +1166,154 @@ def _bwd_dx_state_ddA_kernel(
     )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "T",
-        "stride_da_b",
-        "stride_da_h",
-        "stride_da_c",
-        "stride_da_l",
-        "stride_ddae_b",
-        "stride_ddae_h",
-        "stride_ddae_c",
-        "stride_dt_b",
-        "stride_dt_t",
-        "stride_dt_h",
-        "stride_ddt_b",
-        "stride_ddt_t",
-        "stride_ddt_h",
-        "stride_dAp_b",
-        "stride_dAp_h",
-        "stride_dAp_c",
-    ]
-)
+@triton.jit(do_not_specialize=["T"])
+def _fused_du_dx_state_ddA_kernel(
+    G_cb_ptr,
+    dA_cs_ptr,
+    dy_h_ptr,
+    du_state_ptr,
+    x_ptr,
+    dy_ptr,
+    dt_ptr,
+    D_ptr,
+    dx_ptr,
+    ddt_u_ptr,
+    ddA_state_ptr,
+    T,
+    P,
+    stride_g_b,
+    stride_g_c,
+    stride_g_g,
+    stride_g_l,
+    stride_g_s,
+    stride_da_b,
+    stride_da_h,
+    stride_da_c,
+    stride_da_l,
+    stride_dyh_b,
+    stride_dyh_c,
+    stride_dyh_h,
+    stride_dyh_l,
+    stride_dyh_p,
+    stride_dus_b,
+    stride_dus_c,
+    stride_dus_g,
+    stride_dus_s,
+    stride_dus_q,
+    stride_dus_p,
+    stride_x_b,
+    stride_x_t,
+    stride_x_h,
+    stride_x_p,
+    stride_dy_b,
+    stride_dy_t,
+    stride_dy_h,
+    stride_dy_p,
+    stride_dt_b,
+    stride_dt_t,
+    stride_dt_h,
+    stride_dx_b,
+    stride_dx_t,
+    stride_dx_h,
+    stride_dx_p,
+    stride_ddt_b,
+    stride_ddt_t,
+    stride_ddt_h,
+    CHUNK_SIZE: tl.constexpr,
+    HPG: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """Fused upper-triangular exact-IEEE-FP32 ``M^T @ dy + du_state`` -> ``(dx, ddt_u, ddA_state)`` without ``M``."""
+    pid_b = tl.program_id(0).to(tl.int64)
+    pid_c = tl.program_id(1).to(tl.int64)
+    pid_hs = tl.program_id(2).to(tl.int64)
+    num_sb = CHUNK_SIZE // BLOCK_S
+    pid_h = pid_hs // num_sb
+    pid_sb = pid_hs % num_sb
+    pid_g = pid_h // HPG
+    pid_q = pid_h % HPG
+
+    offs_s = pid_sb * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+    offs_p = tl.arange(0, BLOCK_P).to(tl.int64)
+    mask_p = offs_p < P
+
+    da_base = dA_cs_ptr + pid_b * stride_da_b + pid_h * stride_da_h + pid_c * stride_da_c
+    da_s = tl.load(da_base + offs_s * stride_da_l).to(tl.float64)
+
+    g_base = G_cb_ptr + pid_b * stride_g_b + pid_c * stride_g_c + pid_g * stride_g_g + offs_s[:, None] * stride_g_s
+    dyh_base = dy_h_ptr + pid_b * stride_dyh_b + pid_c * stride_dyh_c + pid_h * stride_dyh_h + offs_p[None, :] * stride_dyh_p
+
+    dud = tl.zeros((BLOCK_S, BLOCK_P), dtype=tl.float32)
+    s_start = pid_sb * BLOCK_S
+    for l0 in range(s_start, CHUNK_SIZE, BLOCK_L):
+        offs_l = l0 + tl.arange(0, BLOCK_L).to(tl.int64)
+        da_l = tl.load(da_base + offs_l * stride_da_l).to(tl.float64)
+        g_t = tl.load(g_base + offs_l[None, :] * stride_g_l).to(tl.float32)
+        valid = offs_l[None, :] >= offs_s[:, None]
+        m_t = tl.where(valid, g_t * tl.exp(tl.minimum((da_l[None, :] - da_s[:, None]).to(tl.float32), 0.0)), 0.0)
+        dy_tile = tl.load(dyh_base + offs_l[:, None] * stride_dyh_l, mask=mask_p[None, :], other=0.0).to(tl.float32)
+        dud = tl.dot(m_t, dy_tile, acc=dud, input_precision="ieee")
+
+    t = pid_c * CHUNK_SIZE + offs_s
+    mt = t < T
+    mask = mt[:, None] & mask_p[None, :]
+
+    da_last = tl.load(da_base + (CHUNK_SIZE - 1) * stride_da_l).to(tl.float64)
+    dec_end = tl.exp(tl.minimum((da_last - da_s).to(tl.float32), 0.0))
+
+    dt_s = tl.load(
+        dt_ptr + pid_b * stride_dt_b + t * stride_dt_t + pid_h * stride_dt_h,
+        mask=mt,
+        other=0.0,
+    ).to(tl.float32)
+    d_val = tl.load(D_ptr + pid_h).to(tl.float32)
+
+    dus = (
+        tl.load(
+            du_state_ptr
+            + pid_b * stride_dus_b
+            + pid_c * stride_dus_c
+            + pid_g * stride_dus_g
+            + offs_s[:, None] * stride_dus_s
+            + pid_q * stride_dus_q
+            + offs_p[None, :] * stride_dus_p,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        * dec_end[:, None]
+    )
+    xv = tl.load(
+        x_ptr + pid_b * stride_x_b + t[:, None] * stride_x_t + pid_h * stride_x_h + offs_p[None, :] * stride_x_p,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    dyv = tl.load(
+        dy_ptr + pid_b * stride_dy_b + t[:, None] * stride_dy_t + pid_h * stride_dy_h + offs_p[None, :] * stride_dy_p,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    du = tl.where(mask, dud, 0.0) + dus
+    dx_tile = du * dt_s[:, None] + d_val * dyv
+    tl.store(
+        dx_ptr + pid_b * stride_dx_b + t[:, None] * stride_dx_t + pid_h * stride_dx_h + offs_p[None, :] * stride_dx_p,
+        dx_tile,
+        mask=mask,
+    )
+
+    ddt_u = tl.sum(du * xv, axis=1)
+    tl.store(ddt_u_ptr + pid_b * stride_ddt_b + t * stride_ddt_t + pid_h * stride_ddt_h, ddt_u, mask=mt)
+
+    st_term = tl.sum((xv * dt_s[:, None]) * dus, axis=1)
+    tl.store(
+        ddA_state_ptr + pid_b * stride_da_b + pid_h * stride_da_h + pid_c * stride_da_c + offs_s * stride_da_l,
+        st_term,
+    )
+
+
+@triton.jit(do_not_specialize=["T", "stride_ddae_b", "stride_ddae_h", "stride_ddae_c", "stride_dAp_b", "stride_dAp_h", "stride_dAp_c"])
 def _bwd_ddA_rev_cumsum_kernel(
     ddA_yoff_ptr,
     ddA_state_ptr,
@@ -1388,6 +1385,14 @@ def _bwd_ddA_rev_cumsum_kernel(
     )
 
 
+def _stride_sig(t: torch.Tensor) -> int:
+    """Compact bitmask of Triton's per-stride specialization classes (``==1``, ``%16==0``, other)."""
+    sig = 0
+    for s in t.stride():
+        sig = (sig << 2) | (2 if s == 1 else (1 if (s & 15) == 0 else 0))
+    return sig
+
+
 class _MambaSSDScan(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dt_eff, A, B_in, C_in, D, initial_states, chunk_size: int):
@@ -1402,81 +1407,95 @@ class _MambaSSDScan(torch.autograd.Function):
         block_p = triton.next_power_of_2(head_dim)
         block_n = triton.next_power_of_2(state_size)
 
-        x_c = x.contiguous()
-        dt_c = dt_eff.contiguous()
+        # Triton kernels index x, dt_eff, B_in, and C_in with full outer strides while specializing unit inner stride.
+        x_c = x if x.stride(-1) == 1 else x.contiguous()
+        dt_c = dt_eff if dt_eff.stride(-1) == 1 else dt_eff.contiguous()
         A_c = A.float().contiguous()
-        B_c = B_in.contiguous()
-        C_c = C_in.contiguous()
+        B_c = B_in if B_in.stride(-1) == 1 else B_in.contiguous()
+        C_c = C_in if C_in.stride(-1) == 1 else C_in.contiguous()
         D_c = D.float().contiguous()
         init_c = initial_states.float().contiguous() if initial_states is not None else None
 
+        dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+        x_sig = _stride_sig(x_c)
+        dt_sig = _stride_sig(dt_c)
+        bc_sig = (_stride_sig(B_c), _stride_sig(C_c))
         dA_cs = torch.empty((batch, heads, chunks, chunk_size), device=x.device, dtype=torch.float64)
         u_h = torch.empty((batch, chunks, heads, chunk_size, head_dim), device=x.device, dtype=torch.float32)
         u_dec_g = torch.empty(
             (batch, chunks, groups, chunk_size, hpg, head_dim), device=x.device, dtype=torch.float32
         )
-        _prep_fwd_kernel[(batch, chunks, heads)](
-            x_c,
-            dt_c,
-            A_c,
-            dA_cs,
-            u_h,
-            u_dec_g,
-            length,
-            head_dim,
-            x_c.stride(0),
-            x_c.stride(1),
-            x_c.stride(2),
-            x_c.stride(3),
-            dt_c.stride(0),
-            dt_c.stride(1),
-            dt_c.stride(2),
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            u_h.stride(0),
-            u_h.stride(1),
-            u_h.stride(2),
-            u_h.stride(3),
-            u_h.stride(4),
-            u_dec_g.stride(0),
-            u_dec_g.stride(1),
-            u_dec_g.stride(2),
-            u_dec_g.stride(3),
-            u_dec_g.stride(4),
-            u_dec_g.stride(5),
-            CHUNK_SIZE=chunk_size,
-            HPG=hpg,
-            BLOCK_L=block_l,
-            BLOCK_P=block_p,
+        launch_triton_fast(
+            _prep_fwd_kernel,
+            (batch, chunks, heads),
+            (x_c.dtype, dt_c.dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig, dt_sig),
+            (
+                x_c,
+                dt_c,
+                A_c,
+                dA_cs,
+                u_h,
+                u_dec_g,
+                length,
+                head_dim,
+                x_c.stride(0),
+                x_c.stride(1),
+                x_c.stride(2),
+                x_c.stride(3),
+                dt_c.stride(0),
+                dt_c.stride(1),
+                dt_c.stride(2),
+                dA_cs.stride(0),
+                dA_cs.stride(1),
+                dA_cs.stride(2),
+                dA_cs.stride(3),
+                u_h.stride(0),
+                u_h.stride(1),
+                u_h.stride(2),
+                u_h.stride(3),
+                u_h.stride(4),
+                u_dec_g.stride(0),
+                u_dec_g.stride(1),
+                u_dec_g.stride(2),
+                u_dec_g.stride(3),
+                u_dec_g.stride(4),
+                u_dec_g.stride(5),
+            ),
+            {"CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_L": block_l, "BLOCK_P": block_p},
+            device_index=dev_idx,
+            tensor_count=5,
         )
 
         B_g = torch.empty((batch, chunks, groups, chunk_size, state_size), device=x.device, dtype=torch.float32)
         C_g = torch.empty_like(B_g)
-        _pack_bc_kernel[(batch, chunks, groups * (chunk_size // block_l))](
-            B_c,
-            C_c,
-            B_g,
-            C_g,
-            length,
-            state_size,
-            B_c.stride(0),
-            B_c.stride(1),
-            B_c.stride(2),
-            B_c.stride(3),
-            C_c.stride(0),
-            C_c.stride(1),
-            C_c.stride(2),
-            C_c.stride(3),
-            B_g.stride(0),
-            B_g.stride(1),
-            B_g.stride(2),
-            B_g.stride(3),
-            B_g.stride(4),
-            CHUNK_SIZE=chunk_size,
-            BLOCK_L=block_l,
-            BLOCK_N=block_n,
+        launch_triton_fast(
+            _pack_bc_kernel,
+            (batch, chunks, groups * (chunk_size // block_l)),
+            (B_c.dtype, C_c.dtype, state_size, chunk_size, block_l, block_n, bc_sig),
+            (
+                B_c,
+                C_c,
+                B_g,
+                C_g,
+                length,
+                state_size,
+                B_c.stride(0),
+                B_c.stride(1),
+                B_c.stride(2),
+                B_c.stride(3),
+                C_c.stride(0),
+                C_c.stride(1),
+                C_c.stride(2),
+                C_c.stride(3),
+                B_g.stride(0),
+                B_g.stride(1),
+                B_g.stride(2),
+                B_g.stride(3),
+                B_g.stride(4),
+            ),
+            {"CHUNK_SIZE": chunk_size, "BLOCK_L": block_l, "BLOCK_N": block_n},
+            device_index=dev_idx,
+            tensor_count=4,
         )
 
         B_g_3d = B_g.view(bcg, chunk_size, state_size)
@@ -1490,38 +1509,42 @@ class _MambaSSDScan(torch.autograd.Function):
         prev_states_g = torch.empty_like(states_g)
         final_state = torch.empty((batch, heads, head_dim, state_size), device=x.device, dtype=torch.float32)
         block_n_sp = min(8, block_n)
-        _state_passing_fwd_kernel[(batch, heads, triton.cdiv(state_size, block_n_sp))](
-            states_g,
-            dA_cs,
-            init_c if init_c is not None else final_state,
-            prev_states_g,
-            final_state,
-            chunks,
-            state_size,
-            head_dim,
-            init_c is not None,
-            states_g.stride(0),
-            states_g.stride(1),
-            states_g.stride(2),
-            states_g.stride(3),
-            states_g.stride(4),
-            states_g.stride(5),
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            init_c.stride(0) if init_c is not None else 0,
-            init_c.stride(1) if init_c is not None else 0,
-            init_c.stride(2) if init_c is not None else 0,
-            init_c.stride(3) if init_c is not None else 0,
-            final_state.stride(0),
-            final_state.stride(1),
-            final_state.stride(2),
-            final_state.stride(3),
-            CHUNK_SIZE=chunk_size,
-            HPG=hpg,
-            BLOCK_N=block_n_sp,
-            BLOCK_P=block_p,
+        has_init = init_c is not None
+        launch_triton_fast(
+            _state_passing_fwd_kernel,
+            (batch, heads, triton.cdiv(state_size, block_n_sp)),
+            (has_init, state_size, head_dim, chunk_size, hpg, block_n_sp, block_p),
+            (
+                states_g,
+                dA_cs,
+                init_c if has_init else final_state,
+                prev_states_g,
+                final_state,
+                chunks,
+                state_size,
+                head_dim,
+                states_g.stride(0),
+                states_g.stride(1),
+                states_g.stride(2),
+                states_g.stride(3),
+                states_g.stride(4),
+                states_g.stride(5),
+                dA_cs.stride(0),
+                dA_cs.stride(1),
+                dA_cs.stride(2),
+                dA_cs.stride(3),
+                init_c.stride(0) if has_init else 0,
+                init_c.stride(1) if has_init else 0,
+                init_c.stride(2) if has_init else 0,
+                init_c.stride(3) if has_init else 0,
+                final_state.stride(0),
+                final_state.stride(1),
+                final_state.stride(2),
+                final_state.stride(3),
+            ),
+            {"HAS_INIT": has_init, "CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_N": block_n_sp, "BLOCK_P": block_p},
+            device_index=dev_idx,
+            tensor_count=5,
         )
         del states_g
 
@@ -1529,74 +1552,140 @@ class _MambaSSDScan(torch.autograd.Function):
             batch, chunks, groups, chunk_size, hpg, head_dim
         )
 
-        M = torch.empty((batch, chunks, heads, chunk_size, chunk_size), device=x.device, dtype=torch.float32)
-        num_m = chunk_size // block_m
-        _build_decay_mask_kernel[(batch, chunks, heads * num_m * num_m)](
-            G_cb,
-            dA_cs,
-            M,
-            G_cb.stride(0),
-            G_cb.stride(1),
-            G_cb.stride(2),
-            G_cb.stride(3),
-            G_cb.stride(4),
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            M.stride(0),
-            M.stride(1),
-            M.stride(2),
-            M.stride(3),
-            M.stride(4),
-            CHUNK_SIZE=chunk_size,
-            HPG=hpg,
-            BLOCK_L=block_m,
-            BLOCK_S=block_m,
-        )
-        y_diag = torch.bmm(M.view(bch, chunk_size, chunk_size), u_h.view(bch, chunk_size, head_dim)).view(
-            batch, chunks, heads, chunk_size, head_dim
-        )
-        del M
-
         y = torch.empty((batch, length, heads, head_dim), device=x.device, dtype=torch.float32)
-        _combine_y_kernel[(batch, chunks, heads * (chunk_size // block_l))](
-            y_diag,
-            y_off_noexp,
-            dA_cs,
-            x_c,
-            D_c,
-            y,
-            length,
-            head_dim,
-            y_diag.stride(0),
-            y_diag.stride(1),
-            y_diag.stride(2),
-            y_diag.stride(3),
-            y_diag.stride(4),
-            y_off_noexp.stride(0),
-            y_off_noexp.stride(1),
-            y_off_noexp.stride(2),
-            y_off_noexp.stride(3),
-            y_off_noexp.stride(4),
-            y_off_noexp.stride(5),
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            x_c.stride(0),
-            x_c.stride(1),
-            x_c.stride(2),
-            x_c.stride(3),
-            y.stride(0),
-            y.stride(1),
-            y.stride(2),
-            y.stride(3),
-            CHUNK_SIZE=chunk_size,
-            HPG=hpg,
-            BLOCK_L=block_l,
-            BLOCK_P=block_p,
-        )
+        if chunk_size >= 16 and head_dim >= 16:
+            block_l_f = min(64, chunk_size)
+            block_s_f = min(32, chunk_size)
+            launch_triton_fast(
+                _fused_y_diag_combine_kernel,
+                (batch, chunks, heads * (chunk_size // block_l_f)),
+                (x_c.dtype, head_dim, chunk_size, hpg, block_l_f, block_s_f, block_p, x_sig),
+                (
+                    G_cb,
+                    dA_cs,
+                    u_h,
+                    y_off_noexp,
+                    x_c,
+                    D_c,
+                    y,
+                    length,
+                    head_dim,
+                    G_cb.stride(0),
+                    G_cb.stride(1),
+                    G_cb.stride(2),
+                    G_cb.stride(3),
+                    G_cb.stride(4),
+                    dA_cs.stride(0),
+                    dA_cs.stride(1),
+                    dA_cs.stride(2),
+                    dA_cs.stride(3),
+                    u_h.stride(0),
+                    u_h.stride(1),
+                    u_h.stride(2),
+                    u_h.stride(3),
+                    u_h.stride(4),
+                    y_off_noexp.stride(0),
+                    y_off_noexp.stride(1),
+                    y_off_noexp.stride(2),
+                    y_off_noexp.stride(3),
+                    y_off_noexp.stride(4),
+                    y_off_noexp.stride(5),
+                    x_c.stride(0),
+                    x_c.stride(1),
+                    x_c.stride(2),
+                    x_c.stride(3),
+                    y.stride(0),
+                    y.stride(1),
+                    y.stride(2),
+                    y.stride(3),
+                ),
+                {
+                    "CHUNK_SIZE": chunk_size,
+                    "HPG": hpg,
+                    "BLOCK_L": block_l_f,
+                    "BLOCK_S": block_s_f,
+                    "BLOCK_P": block_p,
+                    "num_warps": 4,
+                },
+                device_index=dev_idx,
+                tensor_count=7,
+            )
+        else:
+            M = torch.empty((batch, chunks, heads, chunk_size, chunk_size), device=x.device, dtype=torch.float32)
+            num_m = chunk_size // block_m
+            launch_triton_fast(
+                _build_decay_mask_kernel,
+                (batch, chunks, heads * num_m * num_m),
+                (chunk_size, hpg, block_m),
+                (
+                    G_cb,
+                    dA_cs,
+                    M,
+                    G_cb.stride(0),
+                    G_cb.stride(1),
+                    G_cb.stride(2),
+                    G_cb.stride(3),
+                    G_cb.stride(4),
+                    dA_cs.stride(0),
+                    dA_cs.stride(1),
+                    dA_cs.stride(2),
+                    dA_cs.stride(3),
+                    M.stride(0),
+                    M.stride(1),
+                    M.stride(2),
+                    M.stride(3),
+                    M.stride(4),
+                ),
+                {"CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_L": block_m, "BLOCK_S": block_m},
+                device_index=dev_idx,
+                tensor_count=3,
+            )
+            y_diag = torch.bmm(M.view(bch, chunk_size, chunk_size), u_h.view(bch, chunk_size, head_dim)).view(
+                batch, chunks, heads, chunk_size, head_dim
+            )
+            del M
+
+            launch_triton_fast(
+                _combine_y_kernel,
+                (batch, chunks, heads * (chunk_size // block_l)),
+                (x_c.dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig),
+                (
+                    y_diag,
+                    y_off_noexp,
+                    dA_cs,
+                    x_c,
+                    D_c,
+                    y,
+                    length,
+                    head_dim,
+                    y_diag.stride(0),
+                    y_diag.stride(1),
+                    y_diag.stride(2),
+                    y_diag.stride(3),
+                    y_diag.stride(4),
+                    y_off_noexp.stride(0),
+                    y_off_noexp.stride(1),
+                    y_off_noexp.stride(2),
+                    y_off_noexp.stride(3),
+                    y_off_noexp.stride(4),
+                    y_off_noexp.stride(5),
+                    dA_cs.stride(0),
+                    dA_cs.stride(1),
+                    dA_cs.stride(2),
+                    dA_cs.stride(3),
+                    x_c.stride(0),
+                    x_c.stride(1),
+                    x_c.stride(2),
+                    x_c.stride(3),
+                    y.stride(0),
+                    y.stride(1),
+                    y.stride(2),
+                    y.stride(3),
+                ),
+                {"CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_L": block_l, "BLOCK_P": block_p},
+                device_index=dev_idx,
+                tensor_count=6,
+            )
 
         ctx.save_for_backward(x_c, dt_c, A_c, D_c, dA_cs, B_g, C_g, G_cb, u_h, u_dec_g, prev_states_g, y_off_noexp)
         ctx.chunk_size = chunk_size
@@ -1631,13 +1720,17 @@ class _MambaSSDScan(torch.autograd.Function):
         block_p = triton.next_power_of_2(head_dim)
         block_n = triton.next_power_of_2(state_size)
 
-        dy_c = dy.float().contiguous()
+        dy_c = dy if (dy.dtype == torch.float32 and dy.stride(-1) == 1) else dy.float().contiguous()
         has_dfinal = dfinal_state is not None
         dfinal_c = dfinal_state.float().contiguous() if has_dfinal else x_c
 
         B_g_3d = B_g.view(bcg, chunk_size, state_size)
         C_g_3d = C_g.view(bcg, chunk_size, state_size)
 
+        dev_idx = x_c.device.index if x_c.device.index is not None else torch.cuda.current_device()
+        x_sig = _stride_sig(x_c)
+        dy_sig = _stride_sig(dy_c)
+        dt_sig = _stride_sig(dt_c)
         dy_h = torch.empty((batch, chunks, heads, chunk_size, head_dim), device=x_c.device, dtype=torch.float32)
         dy_exp_g = torch.empty(
             (batch, chunks, groups, chunk_size, hpg, head_dim), device=x_c.device, dtype=torch.float32
@@ -1645,58 +1738,62 @@ class _MambaSSDScan(torch.autograd.Function):
         ddA_yoff = torch.empty((batch, heads, chunks, chunk_size), device=x_c.device, dtype=torch.float32)
         num_lb = chunk_size // block_l
         dD_parts = torch.empty((batch, heads, chunks, num_lb), device=x_c.device, dtype=torch.float32)
-        _prep_bwd_dy_kernel[(batch, chunks, heads * num_lb)](
-            dy_c,
-            x_c,
-            y_off_noexp,
-            dA_cs,
-            dy_h,
-            dy_exp_g,
-            ddA_yoff,
-            dD_parts,
-            length,
-            head_dim,
-            dy_c.stride(0),
-            dy_c.stride(1),
-            dy_c.stride(2),
-            dy_c.stride(3),
-            x_c.stride(0),
-            x_c.stride(1),
-            x_c.stride(2),
-            x_c.stride(3),
-            y_off_noexp.stride(0),
-            y_off_noexp.stride(1),
-            y_off_noexp.stride(2),
-            y_off_noexp.stride(3),
-            y_off_noexp.stride(4),
-            y_off_noexp.stride(5),
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            dy_h.stride(0),
-            dy_h.stride(1),
-            dy_h.stride(2),
-            dy_h.stride(3),
-            dy_h.stride(4),
-            dy_exp_g.stride(0),
-            dy_exp_g.stride(1),
-            dy_exp_g.stride(2),
-            dy_exp_g.stride(3),
-            dy_exp_g.stride(4),
-            dy_exp_g.stride(5),
-            ddA_yoff.stride(0),
-            ddA_yoff.stride(1),
-            ddA_yoff.stride(2),
-            ddA_yoff.stride(3),
-            dD_parts.stride(0),
-            dD_parts.stride(1),
-            dD_parts.stride(2),
-            dD_parts.stride(3),
-            CHUNK_SIZE=chunk_size,
-            HPG=hpg,
-            BLOCK_L=block_l,
-            BLOCK_P=block_p,
+        launch_triton_fast(
+            _prep_bwd_dy_kernel,
+            (batch, chunks, heads * num_lb),
+            (dy_c.dtype, x_c.dtype, head_dim, chunk_size, hpg, block_l, block_p, dy_sig, x_sig),
+            (
+                dy_c,
+                x_c,
+                y_off_noexp,
+                dA_cs,
+                dy_h,
+                dy_exp_g,
+                ddA_yoff,
+                dD_parts,
+                length,
+                head_dim,
+                dy_c.stride(0),
+                dy_c.stride(1),
+                dy_c.stride(2),
+                dy_c.stride(3),
+                x_c.stride(0),
+                x_c.stride(1),
+                x_c.stride(2),
+                x_c.stride(3),
+                y_off_noexp.stride(0),
+                y_off_noexp.stride(1),
+                y_off_noexp.stride(2),
+                y_off_noexp.stride(3),
+                y_off_noexp.stride(4),
+                y_off_noexp.stride(5),
+                dA_cs.stride(0),
+                dA_cs.stride(1),
+                dA_cs.stride(2),
+                dA_cs.stride(3),
+                dy_h.stride(0),
+                dy_h.stride(1),
+                dy_h.stride(2),
+                dy_h.stride(3),
+                dy_h.stride(4),
+                dy_exp_g.stride(0),
+                dy_exp_g.stride(1),
+                dy_exp_g.stride(2),
+                dy_exp_g.stride(3),
+                dy_exp_g.stride(4),
+                dy_exp_g.stride(5),
+                ddA_yoff.stride(0),
+                ddA_yoff.stride(1),
+                ddA_yoff.stride(2),
+                ddA_yoff.stride(3),
+                dD_parts.stride(0),
+                dD_parts.stride(1),
+                dD_parts.stride(2),
+                dD_parts.stride(3),
+            ),
+            {"CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_L": block_l, "BLOCK_P": block_p},
+            device_index=dev_idx,
+            tensor_count=8,
         )
         dD = dD_parts.sum(dim=(0, 2, 3))
 
@@ -1710,45 +1807,54 @@ class _MambaSSDScan(torch.autograd.Function):
         num_nb = triton.cdiv(state_size, block_n_sp)
         ddA_end_parts = torch.empty((batch, heads, chunks, num_nb), device=x_c.device, dtype=torch.float32)
         dinit = torch.empty((batch, heads, head_dim, state_size), device=x_c.device, dtype=torch.float32) if ctx.has_init else None
-        _state_passing_bwd_kernel[(batch, heads, num_nb)](
-            dprev_g,
-            prev_states_g,
-            dA_cs,
-            dfinal_c,
-            dstates_g,
-            ddA_end_parts,
-            dinit if dinit is not None else dstates_g,
-            chunks,
-            state_size,
-            head_dim,
-            has_dfinal,
-            ctx.has_init,
-            dprev_g.stride(0),
-            dprev_g.stride(1),
-            dprev_g.stride(2),
-            dprev_g.stride(3),
-            dprev_g.stride(4),
-            dprev_g.stride(5),
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            dfinal_c.stride(0) if has_dfinal else 0,
-            dfinal_c.stride(1) if has_dfinal else 0,
-            dfinal_c.stride(2) if has_dfinal else 0,
-            dfinal_c.stride(3) if has_dfinal else 0,
-            ddA_end_parts.stride(0),
-            ddA_end_parts.stride(1),
-            ddA_end_parts.stride(2),
-            ddA_end_parts.stride(3),
-            dinit.stride(0) if dinit is not None else 0,
-            dinit.stride(1) if dinit is not None else 0,
-            dinit.stride(2) if dinit is not None else 0,
-            dinit.stride(3) if dinit is not None else 0,
-            CHUNK_SIZE=chunk_size,
-            HPG=hpg,
-            BLOCK_N=block_n_sp,
-            BLOCK_P=block_p,
+        launch_triton_fast(
+            _state_passing_bwd_kernel,
+            (batch, heads, num_nb),
+            (dfinal_c.dtype, has_dfinal, ctx.has_init, state_size, head_dim, chunk_size, hpg, block_n_sp, block_p),
+            (
+                dprev_g,
+                prev_states_g,
+                dA_cs,
+                dfinal_c,
+                dstates_g,
+                ddA_end_parts,
+                dinit if dinit is not None else dstates_g,
+                chunks,
+                state_size,
+                head_dim,
+                dprev_g.stride(0),
+                dprev_g.stride(1),
+                dprev_g.stride(2),
+                dprev_g.stride(3),
+                dprev_g.stride(4),
+                dprev_g.stride(5),
+                dA_cs.stride(0),
+                dA_cs.stride(1),
+                dA_cs.stride(2),
+                dA_cs.stride(3),
+                dfinal_c.stride(0) if has_dfinal else 0,
+                dfinal_c.stride(1) if has_dfinal else 0,
+                dfinal_c.stride(2) if has_dfinal else 0,
+                dfinal_c.stride(3) if has_dfinal else 0,
+                ddA_end_parts.stride(0),
+                ddA_end_parts.stride(1),
+                ddA_end_parts.stride(2),
+                ddA_end_parts.stride(3),
+                dinit.stride(0) if dinit is not None else 0,
+                dinit.stride(1) if dinit is not None else 0,
+                dinit.stride(2) if dinit is not None else 0,
+                dinit.stride(3) if dinit is not None else 0,
+            ),
+            {
+                "HAS_DFINAL": has_dfinal,
+                "HAS_DINIT": ctx.has_init,
+                "CHUNK_SIZE": chunk_size,
+                "HPG": hpg,
+                "BLOCK_N": block_n_sp,
+                "BLOCK_P": block_p,
+            },
+            device_index=dev_idx,
+            tensor_count=7,
         )
         ddA_end = ddA_end_parts.sum(dim=-1)
         del dprev_g
@@ -1756,36 +1862,43 @@ class _MambaSSDScan(torch.autograd.Function):
         dstates_3d = dstates_g.view(bcg, state_size, hpg * head_dim)
         du_state_noexp = torch.bmm(B_g_3d, dstates_3d).view(batch, chunks, groups, chunk_size, hpg, head_dim)
 
-        M = torch.empty((batch, chunks, heads, chunk_size, chunk_size), device=x_c.device, dtype=torch.float32)
         num_lm = chunk_size // block_m
-        _build_decay_mask_kernel[(batch, chunks, heads * num_lm * num_lm)](
-            G_cb,
-            dA_cs,
-            M,
-            G_cb.stride(0),
-            G_cb.stride(1),
-            G_cb.stride(2),
-            G_cb.stride(3),
-            G_cb.stride(4),
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            M.stride(0),
-            M.stride(1),
-            M.stride(2),
-            M.stride(3),
-            M.stride(4),
-            CHUNK_SIZE=chunk_size,
-            HPG=hpg,
-            BLOCK_L=block_m,
-            BLOCK_S=block_m,
-        )
         dy_h_3d = dy_h.view(bch, chunk_size, head_dim)
-        du_diag = torch.bmm(M.view(bch, chunk_size, chunk_size).transpose(1, 2), dy_h_3d).view(
-            batch, chunks, heads, chunk_size, head_dim
-        )
-        del M
+        use_fused_diag = chunk_size >= 16 and head_dim >= 16
+        du_diag = None
+        if not use_fused_diag:
+            M = torch.empty((batch, chunks, heads, chunk_size, chunk_size), device=x_c.device, dtype=torch.float32)
+            launch_triton_fast(
+                _build_decay_mask_kernel,
+                (batch, chunks, heads * num_lm * num_lm),
+                (chunk_size, hpg, block_m),
+                (
+                    G_cb,
+                    dA_cs,
+                    M,
+                    G_cb.stride(0),
+                    G_cb.stride(1),
+                    G_cb.stride(2),
+                    G_cb.stride(3),
+                    G_cb.stride(4),
+                    dA_cs.stride(0),
+                    dA_cs.stride(1),
+                    dA_cs.stride(2),
+                    dA_cs.stride(3),
+                    M.stride(0),
+                    M.stride(1),
+                    M.stride(2),
+                    M.stride(3),
+                    M.stride(4),
+                ),
+                {"CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_L": block_m, "BLOCK_S": block_m},
+                device_index=dev_idx,
+                tensor_count=3,
+            )
+            du_diag = torch.bmm(M.view(bch, chunk_size, chunk_size).transpose(1, 2), dy_h_3d).view(
+                batch, chunks, heads, chunk_size, head_dim
+            )
+            del M
 
         dM_raw = torch.bmm(dy_h_3d, u_h.view(bch, chunk_size, head_dim).transpose(1, 2)).view(
             batch, chunks, heads, chunk_size, chunk_size
@@ -1793,41 +1906,45 @@ class _MambaSSDScan(torch.autograd.Function):
         dCB_g = torch.empty_like(G_cb)
         ddA_row_parts = torch.empty((batch, heads, chunks, chunk_size, num_lm), device=x_c.device, dtype=torch.float32)
         ddA_col_parts = torch.empty((batch, heads, chunks, chunk_size, num_lm), device=x_c.device, dtype=torch.float32)
-        _dM_to_dCB_ddA_kernel[(batch, chunks, groups * num_lm * num_lm)](
-            dM_raw,
-            G_cb,
-            dA_cs,
-            dCB_g,
-            ddA_row_parts,
-            ddA_col_parts,
-            dM_raw.stride(0),
-            dM_raw.stride(1),
-            dM_raw.stride(2),
-            dM_raw.stride(3),
-            dM_raw.stride(4),
-            G_cb.stride(0),
-            G_cb.stride(1),
-            G_cb.stride(2),
-            G_cb.stride(3),
-            G_cb.stride(4),
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            ddA_row_parts.stride(0),
-            ddA_row_parts.stride(1),
-            ddA_row_parts.stride(2),
-            ddA_row_parts.stride(3),
-            ddA_row_parts.stride(4),
-            ddA_col_parts.stride(0),
-            ddA_col_parts.stride(1),
-            ddA_col_parts.stride(2),
-            ddA_col_parts.stride(3),
-            ddA_col_parts.stride(4),
-            CHUNK_SIZE=chunk_size,
-            HPG=hpg,
-            BLOCK_L=block_m,
-            BLOCK_S=block_m,
+        launch_triton_fast(
+            _dM_to_dCB_ddA_kernel,
+            (batch, chunks, groups * num_lm * num_lm),
+            (chunk_size, hpg, block_m),
+            (
+                dM_raw,
+                G_cb,
+                dA_cs,
+                dCB_g,
+                ddA_row_parts,
+                ddA_col_parts,
+                dM_raw.stride(0),
+                dM_raw.stride(1),
+                dM_raw.stride(2),
+                dM_raw.stride(3),
+                dM_raw.stride(4),
+                G_cb.stride(0),
+                G_cb.stride(1),
+                G_cb.stride(2),
+                G_cb.stride(3),
+                G_cb.stride(4),
+                dA_cs.stride(0),
+                dA_cs.stride(1),
+                dA_cs.stride(2),
+                dA_cs.stride(3),
+                ddA_row_parts.stride(0),
+                ddA_row_parts.stride(1),
+                ddA_row_parts.stride(2),
+                ddA_row_parts.stride(3),
+                ddA_row_parts.stride(4),
+                ddA_col_parts.stride(0),
+                ddA_col_parts.stride(1),
+                ddA_col_parts.stride(2),
+                ddA_col_parts.stride(3),
+                ddA_col_parts.stride(4),
+            ),
+            {"CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_L": block_m, "BLOCK_S": block_m},
+            device_index=dev_idx,
+            tensor_count=6,
         )
         del dM_raw
         ddA_diag_row = ddA_row_parts.sum(dim=-1)
@@ -1845,111 +1962,214 @@ class _MambaSSDScan(torch.autograd.Function):
         dC = torch.empty((batch, length, groups, state_size), device=x_c.device, dtype=c_dt)
         dB_g_5d = dB_g.view(batch, chunks, groups, chunk_size, state_size)
         dC_g_5d = dC_g.view(batch, chunks, groups, chunk_size, state_size)
-        _unpack_dbc_kernel[(batch, chunks, groups * (chunk_size // block_l))](
-            dB_g_5d,
-            dC_g_5d,
-            dB,
-            dC,
-            length,
-            state_size,
-            dB_g_5d.stride(0),
-            dB_g_5d.stride(1),
-            dB_g_5d.stride(2),
-            dB_g_5d.stride(3),
-            dB_g_5d.stride(4),
-            dB.stride(0),
-            dB.stride(1),
-            dB.stride(2),
-            dB.stride(3),
-            CHUNK_SIZE=chunk_size,
-            BLOCK_L=block_l,
-            BLOCK_N=block_n,
+        launch_triton_fast(
+            _unpack_dbc_kernel,
+            (batch, chunks, groups * (chunk_size // block_l)),
+            (b_dt, c_dt, state_size, chunk_size, block_l, block_n),
+            (
+                dB_g_5d,
+                dC_g_5d,
+                dB,
+                dC,
+                length,
+                state_size,
+                dB_g_5d.stride(0),
+                dB_g_5d.stride(1),
+                dB_g_5d.stride(2),
+                dB_g_5d.stride(3),
+                dB_g_5d.stride(4),
+                dB.stride(0),
+                dB.stride(1),
+                dB.stride(2),
+                dB.stride(3),
+            ),
+            {"CHUNK_SIZE": chunk_size, "BLOCK_L": block_l, "BLOCK_N": block_n},
+            device_index=dev_idx,
+            tensor_count=4,
         )
 
         dx = torch.empty((batch, length, heads, head_dim), device=x_c.device, dtype=x_dt)
         ddt = torch.empty((batch, length, heads), device=x_c.device, dtype=torch.float32)
         ddA_state = torch.empty((batch, heads, chunks, chunk_size), device=x_c.device, dtype=torch.float32)
-        _bwd_dx_state_ddA_kernel[(batch, chunks, heads * num_lb)](
-            du_diag,
-            du_state_noexp,
-            x_c,
-            dy_c,
-            dt_c,
-            D_c,
-            dA_cs,
-            dx,
-            ddt,
-            ddA_state,
-            length,
-            head_dim,
-            du_diag.stride(0),
-            du_diag.stride(1),
-            du_diag.stride(2),
-            du_diag.stride(3),
-            du_diag.stride(4),
-            du_state_noexp.stride(0),
-            du_state_noexp.stride(1),
-            du_state_noexp.stride(2),
-            du_state_noexp.stride(3),
-            du_state_noexp.stride(4),
-            du_state_noexp.stride(5),
-            x_c.stride(0),
-            x_c.stride(1),
-            x_c.stride(2),
-            x_c.stride(3),
-            dy_c.stride(0),
-            dy_c.stride(1),
-            dy_c.stride(2),
-            dy_c.stride(3),
-            dt_c.stride(0),
-            dt_c.stride(1),
-            dt_c.stride(2),
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            dx.stride(0),
-            dx.stride(1),
-            dx.stride(2),
-            dx.stride(3),
-            ddt.stride(0),
-            ddt.stride(1),
-            ddt.stride(2),
-            CHUNK_SIZE=chunk_size,
-            HPG=hpg,
-            BLOCK_L=block_l,
-            BLOCK_P=block_p,
-        )
+        if use_fused_diag:
+            block_s_f = min(32, chunk_size)
+            block_l_f = min(32, chunk_size)
+            launch_triton_fast(
+                _fused_du_dx_state_ddA_kernel,
+                (batch, chunks, heads * (chunk_size // block_s_f)),
+                (
+                    x_c.dtype,
+                    dy_c.dtype,
+                    dt_c.dtype,
+                    dx.dtype,
+                    head_dim,
+                    chunk_size,
+                    hpg,
+                    block_s_f,
+                    block_l_f,
+                    block_p,
+                    x_sig,
+                    dy_sig,
+                    dt_sig,
+                ),
+                (
+                    G_cb,
+                    dA_cs,
+                    dy_h,
+                    du_state_noexp,
+                    x_c,
+                    dy_c,
+                    dt_c,
+                    D_c,
+                    dx,
+                    ddt,
+                    ddA_state,
+                    length,
+                    head_dim,
+                    G_cb.stride(0),
+                    G_cb.stride(1),
+                    G_cb.stride(2),
+                    G_cb.stride(3),
+                    G_cb.stride(4),
+                    dA_cs.stride(0),
+                    dA_cs.stride(1),
+                    dA_cs.stride(2),
+                    dA_cs.stride(3),
+                    dy_h.stride(0),
+                    dy_h.stride(1),
+                    dy_h.stride(2),
+                    dy_h.stride(3),
+                    dy_h.stride(4),
+                    du_state_noexp.stride(0),
+                    du_state_noexp.stride(1),
+                    du_state_noexp.stride(2),
+                    du_state_noexp.stride(3),
+                    du_state_noexp.stride(4),
+                    du_state_noexp.stride(5),
+                    x_c.stride(0),
+                    x_c.stride(1),
+                    x_c.stride(2),
+                    x_c.stride(3),
+                    dy_c.stride(0),
+                    dy_c.stride(1),
+                    dy_c.stride(2),
+                    dy_c.stride(3),
+                    dt_c.stride(0),
+                    dt_c.stride(1),
+                    dt_c.stride(2),
+                    dx.stride(0),
+                    dx.stride(1),
+                    dx.stride(2),
+                    dx.stride(3),
+                    ddt.stride(0),
+                    ddt.stride(1),
+                    ddt.stride(2),
+                ),
+                {
+                    "CHUNK_SIZE": chunk_size,
+                    "HPG": hpg,
+                    "BLOCK_S": block_s_f,
+                    "BLOCK_L": block_l_f,
+                    "BLOCK_P": block_p,
+                    "num_warps": 4,
+                },
+                device_index=dev_idx,
+                tensor_count=11,
+            )
+        else:
+            assert du_diag is not None
+            launch_triton_fast(
+                _bwd_dx_state_ddA_kernel,
+                (batch, chunks, heads * num_lb),
+                (x_c.dtype, dy_c.dtype, dt_c.dtype, dx.dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig, dy_sig, dt_sig),
+                (
+                    du_diag,
+                    du_state_noexp,
+                    x_c,
+                    dy_c,
+                    dt_c,
+                    D_c,
+                    dA_cs,
+                    dx,
+                    ddt,
+                    ddA_state,
+                    length,
+                    head_dim,
+                    du_diag.stride(0),
+                    du_diag.stride(1),
+                    du_diag.stride(2),
+                    du_diag.stride(3),
+                    du_diag.stride(4),
+                    du_state_noexp.stride(0),
+                    du_state_noexp.stride(1),
+                    du_state_noexp.stride(2),
+                    du_state_noexp.stride(3),
+                    du_state_noexp.stride(4),
+                    du_state_noexp.stride(5),
+                    x_c.stride(0),
+                    x_c.stride(1),
+                    x_c.stride(2),
+                    x_c.stride(3),
+                    dy_c.stride(0),
+                    dy_c.stride(1),
+                    dy_c.stride(2),
+                    dy_c.stride(3),
+                    dt_c.stride(0),
+                    dt_c.stride(1),
+                    dt_c.stride(2),
+                    dA_cs.stride(0),
+                    dA_cs.stride(1),
+                    dA_cs.stride(2),
+                    dA_cs.stride(3),
+                    dx.stride(0),
+                    dx.stride(1),
+                    dx.stride(2),
+                    dx.stride(3),
+                    ddt.stride(0),
+                    ddt.stride(1),
+                    ddt.stride(2),
+                ),
+                {"CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_L": block_l, "BLOCK_P": block_p},
+                device_index=dev_idx,
+                tensor_count=10,
+            )
 
         dA_parts = torch.empty((batch, heads, chunks), device=x_c.device, dtype=torch.float32)
-        _bwd_ddA_rev_cumsum_kernel[(batch, heads, chunks)](
-            ddA_yoff,
-            ddA_state,
-            ddA_diag_row,
-            ddA_diag_col,
-            ddA_end,
-            dt_c,
-            A_c,
-            ddt,
-            dA_parts,
-            length,
-            dA_cs.stride(0),
-            dA_cs.stride(1),
-            dA_cs.stride(2),
-            dA_cs.stride(3),
-            ddA_end.stride(0),
-            ddA_end.stride(1),
-            ddA_end.stride(2),
-            dt_c.stride(0),
-            dt_c.stride(1),
-            dt_c.stride(2),
-            ddt.stride(0),
-            ddt.stride(1),
-            ddt.stride(2),
-            dA_parts.stride(0),
-            dA_parts.stride(1),
-            dA_parts.stride(2),
-            CHUNK_SIZE=chunk_size,
+        launch_triton_fast(
+            _bwd_ddA_rev_cumsum_kernel,
+            (batch, heads, chunks),
+            (dt_c.dtype, chunk_size, dt_sig),
+            (
+                ddA_yoff,
+                ddA_state,
+                ddA_diag_row,
+                ddA_diag_col,
+                ddA_end,
+                dt_c,
+                A_c,
+                ddt,
+                dA_parts,
+                length,
+                dA_cs.stride(0),
+                dA_cs.stride(1),
+                dA_cs.stride(2),
+                dA_cs.stride(3),
+                ddA_end.stride(0),
+                ddA_end.stride(1),
+                ddA_end.stride(2),
+                dt_c.stride(0),
+                dt_c.stride(1),
+                dt_c.stride(2),
+                ddt.stride(0),
+                ddt.stride(1),
+                ddt.stride(2),
+                dA_parts.stride(0),
+                dA_parts.stride(1),
+                dA_parts.stride(2),
+            ),
+            {"CHUNK_SIZE": chunk_size},
+            device_index=dev_idx,
+            tensor_count=9,
         )
         dA = dA_parts.sum(dim=(0, 2))
 
@@ -2004,10 +2224,12 @@ def mamba_ssd_compiled_kernel_counts() -> dict[str, int]:
         _state_passing_fwd_kernel,
         _build_decay_mask_kernel,
         _combine_y_kernel,
+        _fused_y_diag_combine_kernel,
         _prep_bwd_dy_kernel,
         _state_passing_bwd_kernel,
         _dM_to_dCB_ddA_kernel,
         _bwd_dx_state_ddA_kernel,
+        _fused_du_dx_state_ddA_kernel,
         _bwd_ddA_rev_cumsum_kernel,
     )
     return {

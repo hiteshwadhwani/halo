@@ -13,6 +13,8 @@ import triton.language as tl
 from liger_kernel.ops import LigerReLUSquaredFunction
 from torch import nn
 
+from halo.kernels.triton_launch import launch_triton_fast
+
 
 class FusedReLUSquared(nn.Module):
     """``relu(x) ** 2`` as one Triton kernel on CUDA, eager elsewhere; refuses an autocast-enabled call."""
@@ -62,8 +64,15 @@ class _AutocastReLUSquared(torch.autograd.Function):
         rows, width = x2.shape
         out = torch.empty(x2.shape, device=x.device, dtype=torch.float32)
         block = triton.next_power_of_2(width)
-        _autocast_relu2_fwd_kernel[(rows,)](
-            x2, out, rows, x2.stride(0), N_COLS=width, BLOCK_M=block, num_warps=4
+        dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+        launch_triton_fast(
+            _autocast_relu2_fwd_kernel,
+            (rows,),
+            (x2.dtype, width, x2.stride(0), block),
+            (x2, out, rows, x2.stride(0)),
+            {"N_COLS": width, "BLOCK_M": block, "num_warps": 4},
+            device_index=dev_idx,
+            tensor_count=2,
         )
         ctx.save_for_backward(x2)
         ctx.shape = shape
@@ -79,8 +88,15 @@ class _AutocastReLUSquared(torch.autograd.Function):
         rows, width = dy2.shape
         dx = torch.empty(dy2.shape, device=dy.device, dtype=torch.float32)
         block = triton.next_power_of_2(width)
-        _autocast_relu2_bwd_kernel[(rows,)](
-            x2, dy2, dx, rows, x2.stride(0), N_COLS=width, BLOCK_M=block, num_warps=4
+        dev_idx = dy.device.index if dy.device.index is not None else torch.cuda.current_device()
+        launch_triton_fast(
+            _autocast_relu2_bwd_kernel,
+            (rows,),
+            (x2.dtype, dy2.dtype, width, x2.stride(0), block),
+            (x2, dy2, dx, rows, x2.stride(0)),
+            {"N_COLS": width, "BLOCK_M": block, "num_warps": 4},
+            device_index=dev_idx,
+            tensor_count=3,
         )
         return dx.view(shape)
 
