@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.env import env_flag
 from halo.kernels.fused_relu2 import (
     AutocastReLUSquared,
     FusedReLUSquared,
@@ -16,6 +17,29 @@ from halo.kernels.fused_relu2 import (
     warm_autocast_relu2,
 )
 from halo.models.moe.family_specs import NEMOTRON_H
+
+
+def uses_fast_router_mm() -> bool:
+    """Whether Nemotron-H's router uses BF16 Tensor-Core GEMM with FP32 output instead of materializing flat.float()."""
+    return env_flag("HALO_FAST_ROUTER_MM", False)
+
+
+class _BF16ToFP32Linear(torch.autograd.Function):
+    """Exact BF16->FP32 linear via ``torch.mm(..., out_dtype=torch.float32)``: every bf16*bf16 product fits
+    losslessly in FP32's 24-bit significand while avoiding the ``flat.float()`` + ``ToCopyBackward0`` copies."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        return torch.mm(x, weight.t(), out_dtype=torch.float32)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        go = grad_out.to(torch.bfloat16)
+        grad_x = torch.mm(go, weight) if ctx.needs_input_grad[0] else None
+        grad_w = torch.mm(go.t(), x) if ctx.needs_input_grad[1] else None
+        return grad_x, grad_w
 
 
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
@@ -86,8 +110,18 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
+        weight = self.gate.weight
+        if (
+            uses_fast_router_mm()
+            and flat.is_cuda
+            and flat.ndim == 2
+            and flat.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+        ):
+            with torch.amp.autocast("cuda", enabled=False):
+                return _BF16ToFP32Linear.apply(flat, weight)
         with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(flat.float(), self.gate.weight.float())
+            return F.linear(flat.float(), weight.float())
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

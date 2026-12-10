@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.pad_last_dim import pad_last_dim_zero, uses_deepep_triton_pad, warm_pad_last_dim_zero
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -312,6 +313,13 @@ class _ElasticBackend(DeepEPBackend):
         self._num_topk = num_topk
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
         if built:
+            if self._needs_pad and uses_deepep_triton_pad():
+                warm_pad_last_dim_zero(
+                    torch.device("cuda", torch.cuda.current_device()),
+                    torch.bfloat16,
+                    d.hidden_dim,
+                    self._padded_hidden,
+                )
             self._log_built(self._arena.capacity, deterministic)
 
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
@@ -419,6 +427,8 @@ class _ElasticBackend(DeepEPBackend):
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
         if not self._needs_pad:
             return t
+        if uses_deepep_triton_pad() and t.is_cuda:
+            return pad_last_dim_zero(t, self._padded_hidden)
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)

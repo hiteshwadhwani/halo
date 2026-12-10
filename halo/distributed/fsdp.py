@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_non_negative_int, env_positive_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -219,7 +220,14 @@ def _layer_units(
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else LAYERS_PER_UNIT
+    if reshard_after_forward:
+        return 1
+    return env_positive_int("HALO_FSDP_LAYERS_PER_UNIT", LAYERS_PER_UNIT)
+
+
+def fsdp_forward_prefetch_count() -> int:
+    """Number of subsequent FSDP2 decoder units to prefetch ahead during forward (0 = PyTorch default)."""
+    return env_non_negative_int("HALO_FSDP_FORWARD_PREFETCH", 0)
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
@@ -379,6 +387,7 @@ def apply_fsdp2_per_layer(
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
+        fsdp_unit_roots: list[FSDPModule] = []
         for unit in units:
             unit_layers = [layers[index] for index in unit]
             for index in unit:
@@ -388,10 +397,18 @@ def apply_fsdp2_per_layer(
             _shard(*unit_layers, reserved=root_reserved)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
+            if isinstance(unit_layers[0], FSDPModule):
+                fsdp_unit_roots.append(unit_layers[0])
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        prefetch = fsdp_forward_prefetch_count()
+        if prefetch > 0 and len(fsdp_unit_roots) > 1:
+            for idx, unit_root in enumerate(fsdp_unit_roots):
+                targets = fsdp_unit_roots[idx + 1 : idx + 1 + prefetch]
+                if targets:
+                    unit_root.set_modules_to_forward_prefetch(targets)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():

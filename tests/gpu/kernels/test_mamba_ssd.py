@@ -12,6 +12,7 @@ import torch.nn as nn
 import transformers.models.nemotron_h.modeling_nemotron_h as nm
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
+from halo.distributed.expert_parallel.families.nemotron_h import _BF16ToFP32Linear
 from halo.kernels.gated_rms_norm import (
     fused_gated_rms_norm,
     gated_rms_norm_compiled_kernel_counts,
@@ -23,6 +24,7 @@ from halo.kernels.mamba_ssd import (
     mamba_ssd_matmul_mode,
     warm_mamba_ssd_kernels,
 )
+from halo.kernels.pad_last_dim import pad_last_dim_zero, warm_pad_last_dim_zero
 from halo.model_loading.liger.cross_entropy import _fused_causal_lm_loss, _warm_flce_kernel
 from halo.models.families.nemotron_h import (
     _grouped_chunk_scan,
@@ -579,6 +581,47 @@ def test_mamba_ssd_tensor_core_modes():
             assert not torch.backends.cuda.matmul.allow_tf32
 
 
+def test_deepep_triton_pad_and_fast_router_mm():
+    """Verify S2-4B kernels: bit-exact Triton wire padding (incl. 0-row & non-contig) and exact BF16->FP32 router."""
+    dev = torch.device("cuda")
+    warm_pad_last_dim_zero(dev, torch.bfloat16, 2688, 2816)
+    for rows in (0, 1, 17, 4096):
+        x = torch.randn(rows, 2688, device=dev, dtype=torch.bfloat16)
+        ref = x.new_empty(rows, 2816)
+        if rows > 0:
+            ref[..., :2688].copy_(x)
+            ref[..., 2688:].zero_()
+        out = pad_last_dim_zero(x, 2816)
+        assert out.shape == (rows, 2816)
+        assert torch.equal(out, ref)
+
+    # Non-contiguous input with outer stride > hidden must still match bit-exact.
+    wide = torch.randn(32, 3000, device=dev, dtype=torch.bfloat16)[:, :2688]
+    ref_w = wide.new_empty(32, 2816)
+    ref_w[..., :2688].copy_(wide)
+    ref_w[..., 2688:].zero_()
+    assert torch.equal(pad_last_dim_zero(wide, 2816), ref_w)
+
+    with pytest.raises(ValueError, match="padded_dim"):
+        pad_last_dim_zero(torch.zeros((4, 256), device=dev, dtype=torch.bfloat16), 128)
+
+    # BF16->FP32 router linear matches F.linear(x.float(), w.float()) in fp32 output and bf16 grads.
+    torch.manual_seed(9)
+    x = torch.randn(2048, 2688, device=dev, dtype=torch.bfloat16)
+    w = torch.randn(128, 2688, device=dev, dtype=torch.bfloat16) * 0.02
+    dy = torch.randn(2048, 128, device=dev, dtype=torch.float32) * 0.1
+    xr, wr = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+    yr = torch.nn.functional.linear(xr.float(), wr.float())
+    yr.backward(dy)
+    xt, wt = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+    yt = _BF16ToFP32Linear.apply(xt, wt)
+    yt.backward(dy)
+    assert yt.dtype == torch.float32
+    assert _rel_l2(yt, yr) < 1e-5
+    assert _rel_l2(xt.grad, xr.grad) < 5e-3
+    assert _rel_l2(wt.grad, wr.grad) < 5e-3
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba_ssd", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -589,6 +632,7 @@ def run(ctx) -> dict:
     record_check(checks, "bounded_filtered_flce_parity_and_real_batches", test_bounded_filtered_flce_parity_and_real_batches)
     record_check(checks, "fast_triton_launch_bit_exact", test_fast_triton_launch_bit_exact)
     record_check(checks, "mamba_ssd_tensor_core_modes", test_mamba_ssd_tensor_core_modes)
+    record_check(checks, "deepep_triton_pad_and_fast_router_mm", test_deepep_triton_pad_and_fast_router_mm)
     return {"checks": checks}
 
 
