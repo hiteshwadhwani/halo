@@ -21,9 +21,9 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
-ADAPTIVE_EP_BUDGET_FRACTION = 0.82
+ADAPTIVE_EP_BUDGET_FRACTION = 0.88
 # Dropless EP routing skew margin applied to MoE layer activation costs when ep_group_size > 1.
-EP_MOE_SKEW_FACTOR = 1.25
+EP_MOE_SKEW_FACTOR = 1.20
 _MIN_ALLOC_OVERHEAD = 1.08
 _MAX_ALLOC_OVERHEAD = 1.12
 _KNAPSACK_BUCKETS = 2048
@@ -34,7 +34,7 @@ PLAN_OFF_REMEDY = (
 
 def uses_adaptive_gc_plan() -> bool:
     """Whether the heterogeneous ms/GiB adaptive gradient-checkpointing planner is enabled."""
-    return env_flag("HALO_ADAPTIVE_GC_PLAN", False)
+    return env_flag("HALO_ADAPTIVE_GC_PLAN", True)
 
 
 @dataclass(frozen=True)
@@ -347,13 +347,11 @@ def resolve_heterogeneous_policy(
 
     costs: list[int] = []
     values: list[int] = []
-    max_recompute = 0
     for layer in step.layers:
         raw_extra = max(0, layer.recompute_bytes - layer.input_bytes)
         skew = EP_MOE_SKEW_FACTOR if (ep_group_size > 1 and layer.is_moe) else 1.0
         costs.append(int(math.ceil(raw_extra * seq_scale * skew)))
         values.append(max(1, layer.recompute_us))
-        max_recompute = max(max_recompute, layer.recompute_bytes)
 
     head = step.head_phase_peak if step.head_phase_peak > 0 else step.backward_peak
 
@@ -363,13 +361,14 @@ def resolve_heterogeneous_policy(
     if pred_all <= budget_bytes:
         return (False,) * num_layers, pred_all
 
-    # Reserve room for the worst remaining checkpointed layer's recompute spike on top of head_phase_peak.
-    capacity = max(0, budget_bytes - head - max_recompute)
+    # Step-2 fully-checkpointed peak already bounds ``post_loss_base + max_recompute`` as well as
+    # ``head_phase_peak``; subtracting ``max_recompute`` again would double-count transient head memory.
+    base_peak = max(head, step.peak)
+    capacity = max(0, budget_bytes - base_peak)
     uncheckpointed = set(_solve_uncheckpoint_knapsack(costs, values, capacity))
     checkpoint_mask = tuple(i not in uncheckpointed for i in range(num_layers))
     chosen_extra = sum(costs[i] for i in uncheckpointed)
-    rem_recompute = max((step.layers[i].recompute_bytes for i in range(num_layers) if i not in uncheckpointed), default=0)
-    predicted = step.peak if not uncheckpointed else max(head + chosen_extra + rem_recompute, step.peak)
+    predicted = step.peak if not uncheckpointed else base_peak + chosen_extra
     return checkpoint_mask, predicted
 
 

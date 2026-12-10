@@ -587,6 +587,9 @@ class AdaptiveGradientCheckpointingPlanCallback(TrainerCallback):
         )
         self.checkpoint_mask = mask
         still_ckpt = apply_heterogeneous_checkpointing_policy(model, mask)
+        if still_ckpt < len(mask) and torch.cuda.is_available():
+            # Flush Step 1-2's fully-checkpointed allocator segments once before Step 3 allocates the new activation set.
+            torch.cuda.empty_cache()
         if is_global_main_process():
             gib = 2**30
             unckpt_indices = [i for i, ckpt in enumerate(mask) if not ckpt]

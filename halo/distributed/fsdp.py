@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
-LAYERS_PER_UNIT = 2
+LAYERS_PER_UNIT = 16
 
 
 class IdentityParamSet:
@@ -227,7 +227,7 @@ def layers_per_shard_group(reshard_after_forward: bool) -> int:
 
 def fsdp_forward_prefetch_count() -> int:
     """Number of subsequent FSDP2 decoder units to prefetch ahead during forward (0 = PyTorch default)."""
-    return env_non_negative_int("HALO_FSDP_FORWARD_PREFETCH", 0)
+    return env_non_negative_int("HALO_FSDP_FORWARD_PREFETCH", 2)
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:

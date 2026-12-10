@@ -99,7 +99,7 @@ def test_mamba_ssd_parity_and_chunk_invariance():
 
         in_t = [t.detach().clone().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias)]
         init_t = init_s.detach().clone().requires_grad_(True) if with_init else None
-        with _env(HALO_MAMBA_SSD_KERNEL="1"), torch.amp.autocast("cuda", enabled=False):
+        with _env(HALO_MAMBA_SSD_KERNEL="1", HALO_MAMBA_SSD_MATMUL_MODE="fp32"), torch.amp.autocast("cuda", enabled=False):
             yt, fst = _grouped_chunk_scan(
                 in_t[0], in_t[1], in_t[2], in_t[3], in_t[4], 128, in_t[5], in_t[6], init_t, True, _DT_LIMIT
             )
@@ -134,7 +134,7 @@ def test_mamba_ssd_parity_and_chunk_invariance():
         yr, _ = _grouped_chunk_scan(x, dt, A, B, C, 128, D, dt_bias, None, True, _DT_LIMIT)
     for chunk_size in (16, 32, 64, 128, 256):
         in_t = [t.detach().clone().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias)]
-        with torch.amp.autocast("cuda", enabled=False):
+        with _env(HALO_MAMBA_SSD_MATMUL_MODE="fp32"), torch.amp.autocast("cuda", enabled=False):
             yt, _ = mamba_ssd_chunk_scan(
                 in_t[0], in_t[1], in_t[2], in_t[3], in_t[4], chunk_size, in_t[5], in_t[6], None, True, _DT_LIMIT
             )
@@ -186,7 +186,7 @@ def test_mamba_packed_seq_idx_and_conv_boundaries():
         grad_ref = h_ref.grad.detach().clone()
 
     h_opt = h_packed.detach().clone().requires_grad_(True)
-    with _env(HALO_MAMBA_SSD_KERNEL="1", HALO_NEMOTRON_FUSED_GATED_NORM="1"):
+    with _env(HALO_MAMBA_SSD_KERNEL="1", HALO_MAMBA_SSD_MATMUL_MODE="fp32", HALO_NEMOTRON_FUSED_GATED_NORM="1"):
         mixer.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out_opt = mixer(h_opt, seq_idx=seq_idx)
@@ -206,7 +206,7 @@ def test_mamba_packed_seq_idx_and_conv_boundaries():
 
     # 2. Each document inside the packed row must match running that document alone (zero conv + scan leakage).
     offset = 0
-    with _env(HALO_MAMBA_SSD_KERNEL="1", HALO_NEMOTRON_FUSED_GATED_NORM="1"):
+    with _env(HALO_MAMBA_SSD_KERNEL="1", HALO_MAMBA_SSD_MATMUL_MODE="fp32", HALO_NEMOTRON_FUSED_GATED_NORM="1"):
         for ln in doc_lengths:
             h_doc = h_packed[:, offset : offset + ln].detach().clone().requires_grad_(True)
             mixer.zero_grad(set_to_none=True)
@@ -265,7 +265,7 @@ def test_mamba_ssd_warmup_and_loud_failures():
     mixer.A_log.data = mixer.A_log.data.float()
     mixer.D.data = mixer.D.data.float()
     mixer.dt_bias.data = mixer.dt_bias.data.float()
-    with _env(HALO_MAMBA_SSD_KERNEL="1", HALO_NEMOTRON_FUSED_GATED_NORM="1"):
+    with _env(HALO_MAMBA_SSD_KERNEL="1", HALO_MAMBA_SSD_MATMUL_MODE="fp32", HALO_NEMOTRON_FUSED_GATED_NORM="1"):
         _warm_nemotron_mamba_kernels(mixer)
         ssd_before = mamba_ssd_compiled_kernel_counts()
         norm_before = gated_rms_norm_compiled_kernel_counts()

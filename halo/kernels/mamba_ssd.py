@@ -32,7 +32,7 @@ def uses_mamba_ssd_kernel() -> bool:
 
 def mamba_ssd_matmul_mode() -> str:
     """Matmul contraction precision for the CUDA Mamba SSD kernel: 'fp32' (default), 'tf32', or 'bf16'."""
-    mode = env_str("HALO_MAMBA_SSD_MATMUL_MODE", "fp32").lower()
+    mode = env_str("HALO_MAMBA_SSD_MATMUL_MODE", "bf16").lower()
     if mode not in _MATMUL_MODES:
         raise ValueError(
             f"Invalid HALO_MAMBA_SSD_MATMUL_MODE={mode!r}; expected one of {sorted(_MATMUL_MODES)}."

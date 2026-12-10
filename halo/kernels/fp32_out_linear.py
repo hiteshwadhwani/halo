@@ -14,7 +14,7 @@ from halo.env import env_flag
 
 def uses_fast_router_mm() -> bool:
     """Whether FP32-logit MoE routers use BF16->FP32 Tensor-Core ``torch.mm`` instead of ``F.linear(x.float(), w.float())``."""
-    return env_flag("HALO_FAST_ROUTER_MM", False)
+    return env_flag("HALO_FAST_ROUTER_MM", True)
 
 
 class _BF16ToFP32Linear(torch.autograd.Function):

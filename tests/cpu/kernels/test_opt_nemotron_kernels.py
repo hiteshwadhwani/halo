@@ -4,13 +4,17 @@ import pytest
 import torch
 import transformers.models.nemotron_h.modeling_nemotron_h as nm
 
+from halo.distributed.fsdp import fsdp_forward_prefetch_count, layers_per_shard_group
 from halo.distributed.grad_reduce import uses_ep_bucketed_router_sync
+from halo.kernels.fp32_out_linear import uses_fast_router_mm
 from halo.kernels.gated_rms_norm import (
     fused_gated_rms_norm,
     uses_nemotron_fused_gated_norm,
     validate_gated_rms_norm_inputs,
 )
-from halo.kernels.mamba_ssd import uses_mamba_ssd_kernel, validate_mamba_ssd_inputs
+from halo.kernels.grouped_mm import uses_ep_bw_overlap
+from halo.kernels.mamba_ssd import mamba_ssd_matmul_mode, uses_mamba_ssd_kernel, validate_mamba_ssd_inputs
+from halo.kernels.pad_last_dim import uses_deepep_triton_pad
 from halo.kernels.triton_launch import uses_fast_triton_launch
 from halo.model_loading.liger.cross_entropy import (
     resolve_flce_chunk_mem_const,
@@ -18,6 +22,7 @@ from halo.model_loading.liger.cross_entropy import (
     uses_flce_bounded_filter,
 )
 from halo.models.families.nemotron_h import _document_chunk_scan, apply_nemotron_h_patches
+from halo.models.gradient_checkpointing_plan import uses_adaptive_gc_plan
 
 
 def test_opt_in_flags_default_on_and_opt_out(monkeypatch):
@@ -27,6 +32,13 @@ def test_opt_in_flags_default_on_and_opt_out(monkeypatch):
     monkeypatch.delenv("HALO_FLCE_TARGET_CHUNK_ROWS", raising=False)
     monkeypatch.delenv("HALO_EP_BUCKETED_ROUTER_SYNC", raising=False)
     monkeypatch.delenv("HALO_FAST_TRITON_LAUNCH", raising=False)
+    monkeypatch.delenv("HALO_MAMBA_SSD_MATMUL_MODE", raising=False)
+    monkeypatch.delenv("HALO_ADAPTIVE_GC_PLAN", raising=False)
+    monkeypatch.delenv("HALO_DEEPEP_TRITON_PAD", raising=False)
+    monkeypatch.delenv("HALO_FAST_ROUTER_MM", raising=False)
+    monkeypatch.delenv("HALO_FSDP_LAYERS_PER_UNIT", raising=False)
+    monkeypatch.delenv("HALO_FSDP_FORWARD_PREFETCH", raising=False)
+    monkeypatch.delenv("HALO_EP_BW_OVERLAP", raising=False)
 
     assert uses_mamba_ssd_kernel()
     assert uses_nemotron_fused_gated_norm()
@@ -34,6 +46,14 @@ def test_opt_in_flags_default_on_and_opt_out(monkeypatch):
     assert uses_ep_bucketed_router_sync()
     assert uses_fast_triton_launch()
     assert resolve_flce_target_chunk_rows() == 2048
+    assert mamba_ssd_matmul_mode() == "bf16"
+    assert uses_adaptive_gc_plan()
+    assert uses_deepep_triton_pad()
+    assert uses_fast_router_mm()
+    assert layers_per_shard_group(reshard_after_forward=False) == 16
+    assert layers_per_shard_group(reshard_after_forward=True) == 1
+    assert fsdp_forward_prefetch_count() == 2
+    assert not uses_ep_bw_overlap()
 
     monkeypatch.setenv("HALO_MAMBA_SSD_KERNEL", "0")
     monkeypatch.setenv("HALO_NEMOTRON_FUSED_GATED_NORM", "0")
@@ -41,6 +61,13 @@ def test_opt_in_flags_default_on_and_opt_out(monkeypatch):
     monkeypatch.setenv("HALO_FLCE_TARGET_CHUNK_ROWS", "4096")
     monkeypatch.setenv("HALO_EP_BUCKETED_ROUTER_SYNC", "0")
     monkeypatch.setenv("HALO_FAST_TRITON_LAUNCH", "0")
+    monkeypatch.setenv("HALO_MAMBA_SSD_MATMUL_MODE", "fp32")
+    monkeypatch.setenv("HALO_ADAPTIVE_GC_PLAN", "0")
+    monkeypatch.setenv("HALO_DEEPEP_TRITON_PAD", "0")
+    monkeypatch.setenv("HALO_FAST_ROUTER_MM", "0")
+    monkeypatch.setenv("HALO_FSDP_LAYERS_PER_UNIT", "2")
+    monkeypatch.setenv("HALO_FSDP_FORWARD_PREFETCH", "0")
+    monkeypatch.setenv("HALO_EP_BW_OVERLAP", "1")
 
     assert not uses_mamba_ssd_kernel()
     assert not uses_nemotron_fused_gated_norm()
@@ -48,6 +75,13 @@ def test_opt_in_flags_default_on_and_opt_out(monkeypatch):
     assert not uses_ep_bucketed_router_sync()
     assert not uses_fast_triton_launch()
     assert resolve_flce_target_chunk_rows() == 4096
+    assert mamba_ssd_matmul_mode() == "fp32"
+    assert not uses_adaptive_gc_plan()
+    assert not uses_deepep_triton_pad()
+    assert not uses_fast_router_mm()
+    assert layers_per_shard_group(reshard_after_forward=False) == 2
+    assert fsdp_forward_prefetch_count() == 0
+    assert uses_ep_bw_overlap()
 
 
 def test_mamba_ssd_cpu_fallback_and_loud_validation(monkeypatch):

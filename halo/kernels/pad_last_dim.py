@@ -15,7 +15,7 @@ from halo.kernels.triton_launch import launch_triton_fast
 
 def uses_deepep_triton_pad() -> bool:
     """Whether DeepEP wire-width zero-padding uses the fused vectorized Triton kernel."""
-    return env_flag("HALO_DEEPEP_TRITON_PAD", False)
+    return env_flag("HALO_DEEPEP_TRITON_PAD", True)
 
 
 @triton.jit(do_not_specialize=["num_rows"])

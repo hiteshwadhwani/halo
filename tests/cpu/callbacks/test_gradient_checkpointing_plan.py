@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import gc
 import json
+import math
 import os
 import sys
 import weakref
@@ -991,11 +992,11 @@ def test_heterogeneous_knapsack_prefers_high_ms_per_byte():
         measured_tokens=4096,
         layers=layers,
     )
-    # Head=50 GiB, max_recompute=3 GiB -> remaining spike reservation=3 GiB; budget=55.1 GiB leaves +2.1 GiB capacity
+    # Step-2 peak=50 GiB already bounds the single-layer recompute spike; budget=52.1 GiB leaves +2.1 GiB capacity
     # -> must uncheckpoint both Mamba layers (indices 0 and 3) for 10ms saved.
-    mask, predicted = resolve_heterogeneous_policy(step, int(55.1 * gib), ep_group_size=8)
+    mask, predicted = resolve_heterogeneous_policy(step, int(52.1 * gib), ep_group_size=8)
     assert mask == (False, True, True, False, True, True)
-    assert predicted == 55 * gib
+    assert predicted == 52 * gib
 
 
 def test_heterogeneous_policy_all_fit_drops_recompute_spike():
@@ -1032,12 +1033,14 @@ def test_heterogeneous_policy_applies_max_tokens_and_ep_moe_skew():
         measured_tokens=2048,
         layers=layers,
     )
-    # Effective cost = 1 GiB * 2.0 * 1.25 = 2.5 GiB. At +2.4 GiB budget it stays checkpointed; at +2.6 GiB it fits.
-    mask_tight, _ = resolve_heterogeneous_policy(step, int(52.4 * gib), ep_group_size=8, max_tokens=4096)
+    # Effective cost = 1 GiB * 2.0 * EP_MOE_SKEW_FACTOR (2.4 GiB). Tight budget stays checkpointed; loose fits.
+    expected_cost = math.ceil(1 * gib * 2.0 * EP_MOE_SKEW_FACTOR)
+    mask_tight, _ = resolve_heterogeneous_policy(step, 50 * gib + expected_cost - 1, ep_group_size=8, max_tokens=4096)
     assert mask_tight == (True,)
-    mask_loose, predicted = resolve_heterogeneous_policy(step, int(52.6 * gib), ep_group_size=8, max_tokens=4096)
+    mask_loose, predicted = resolve_heterogeneous_policy(
+        step, 50 * gib + expected_cost + 1, ep_group_size=8, max_tokens=4096
+    )
     assert mask_loose == (False,)
-    expected_cost = int(1 * gib * 2.0 * EP_MOE_SKEW_FACTOR)
     assert predicted == 50 * gib + expected_cost
 
 

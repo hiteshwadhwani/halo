@@ -57,9 +57,9 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# H100/H200 (sm_90) and B200/B300 (sm_100/103), where the multi-tensor launch is measured bit-exact.
+# Elsewhere each launch steps one tensor at TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -302,6 +302,49 @@ def _launch_fused(
             f"{table_size} for {len(updates)} tensors"
         )
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
+    has_gs = grad_scale is not None
+    has_sk = skip is not None
+    gs_arg = grad_scale if has_gs else grad
+    sk_arg = skip if has_sk else grad
+    spec = _specialization(update.divisible for update in updates)
+    kwargs = {
+        "HAS_GRAD_SCALE": has_gs,
+        "HAS_SKIP": has_sk,
+        "TABLE_SIZE": table_size,
+        "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+        "BLOCK_SIZE": SR_BLOCK_SIZE,
+        "num_warps": _ADAM_NUM_WARPS,
+        "maxnreg": _ADAM_MAX_REGISTERS,
+        **spec,
+    }
+    if (
+        uses_fast_triton_launch()
+        and p.is_cuda
+        and torch.cuda.is_available()
+        and isinstance(_adam_bf16_sr_kernel, triton.runtime.JITFunction)
+    ):
+        dev_idx = p.device.index if p.device.index is not None else torch.cuda.current_device()
+        cache_key = (
+            p.dtype,
+            grad.dtype,
+            exp_avg.dtype,
+            exp_avg_sq.dtype,
+            has_gs,
+            gs_arg.dtype,
+            has_sk,
+            sk_arg.dtype,
+            table_size,
+            tuple(spec.values()),
+        )
+        launch_triton_fast(
+            _adam_bf16_sr_kernel,
+            (num_programs,),
+            cache_key,
+            (p, grad, exp_avg, exp_avg_sq, index, hparams, len(updates), gs_arg, sk_arg),
+            kwargs,
+            device_index=dev_idx,
+        )
+        return
     _adam_bf16_sr_kernel[(num_programs,)](
         p,
         grad,
@@ -310,16 +353,9 @@ def _launch_fused(
         index,
         hparams,
         len(updates),
-        grad_scale if grad_scale is not None else grad,
-        skip if skip is not None else grad,
-        HAS_GRAD_SCALE=grad_scale is not None,
-        HAS_SKIP=skip is not None,
-        TABLE_SIZE=table_size,
-        BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
-        BLOCK_SIZE=SR_BLOCK_SIZE,
-        num_warps=_ADAM_NUM_WARPS,
-        maxnreg=_ADAM_MAX_REGISTERS,
-        **_specialization(update.divisible for update in updates),
+        gs_arg,
+        sk_arg,
+        **kwargs,
     )
 
 
