@@ -16,7 +16,10 @@ from transformers import TrainingArguments
 from halo.callbacks.balancing import configure_moe_balancing
 from halo.callbacks.early_stop import StopsTrainingEarly
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
-from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
+from halo.callbacks.gradient_checkpointing_plan import (
+    build_gradient_checkpointing_plan_callback,
+    maybe_build_adaptive_gc_plan_callback,
+)
 from halo.config_validation import differs_from_default
 from halo.configs.parallelism_arguments import (
     parallelism_config_from_args,
@@ -34,6 +37,7 @@ from halo.env import nccl_timeout
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
+from halo.models.gradient_checkpointing_plan import uses_adaptive_gc_plan
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
 from halo.runtime.collectives import broadcast_from_rank0
@@ -252,6 +256,17 @@ def configure_balancing_and_build_callbacks(
                 multimodal_rows=multimodal_rows,
             )
         )
+    elif uses_adaptive_gc_plan():
+        adaptive_cb = maybe_build_adaptive_gc_plan_callback(
+            training_config,
+            model,
+            context.parallelism_config,
+            context.trainer_cls,
+            packed_rows=packed_rows,
+            multimodal_rows=multimodal_rows,
+        )
+        if adaptive_cb is not None:
+            callbacks.append(adaptive_cb)
     return callbacks
 
 

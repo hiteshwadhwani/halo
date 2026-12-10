@@ -3,12 +3,15 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.env import env_flag
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -18,9 +21,20 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+ADAPTIVE_EP_BUDGET_FRACTION = 0.82
+# Dropless EP routing skew margin applied to MoE layer activation costs when ep_group_size > 1.
+EP_MOE_SKEW_FACTOR = 1.25
+_MIN_ALLOC_OVERHEAD = 1.08
+_MAX_ALLOC_OVERHEAD = 1.12
+_KNAPSACK_BUCKETS = 2048
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
+
+
+def uses_adaptive_gc_plan() -> bool:
+    """Whether the heterogeneous ms/GiB adaptive gradient-checkpointing planner is enabled."""
+    return env_flag("HALO_ADAPTIVE_GC_PLAN", False)
 
 
 @dataclass(frozen=True)
@@ -206,4 +220,167 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
         )
     for index, layer in enumerate(layers):
         layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+    return sum(layer.gradient_checkpointing for layer in layers)
+
+
+@dataclass(frozen=True)
+class LayerProfile:
+    """Per-layer step-2 recompute measurement: integer microseconds (rank-uniform) and byte deltas."""
+
+    recompute_us: int
+    recompute_bytes: int
+    input_bytes: int
+    is_moe: bool
+
+
+@dataclass(frozen=True)
+class HeterogeneousStepMemory:
+    """World-reduced step-2 measurement for heterogeneous selective activation checkpointing."""
+
+    peak: int
+    head_phase_peak: int
+    backward_peak: int
+    reserved_peak: int
+    non_torch_bytes: int
+    measured_tokens: int
+    layers: tuple[LayerProfile, ...]
+
+
+def layer_is_moe(layer: torch.nn.Module) -> bool:
+    """Model-agnostic MoE detector: checks for an EP dispatcher or block_type == 'moe'."""
+    if getattr(layer, "block_type", None) == "moe":
+        return True
+    return any(hasattr(module, "dispatcher") for module in layer.modules())
+
+
+def adaptive_ineligibility_reasons(ctx: PlanContext, *, max_tokens: int | None) -> list[str]:
+    """Reasons an adaptive heterogeneous plan must not run; relaxes packed_rows when max_tokens is bounded."""
+    reasons = [r for r in refusal_reasons(ctx) if not r.startswith("the collator does not pack the rows")]
+    if not ctx.packed_rows and (max_tokens is None or max_tokens <= 0):
+        reasons.append(
+            "the collator does not pack the rows and max_length is unbounded, so worst-case activation bytes cannot be bounded"
+        )
+    return reasons
+
+
+def adaptive_plan_budget_bytes(
+    step: HeterogeneousStepMemory, total_device_bytes: int, ep_group_size: int
+) -> int:
+    """Safe allocated-byte ceiling net of non-torch memory and bounded caching-allocator overhead."""
+    fraction = ADAPTIVE_EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
+    reserved_ceiling = max(0, int(total_device_bytes * fraction) - step.non_torch_bytes)
+    measured_ratio = step.reserved_peak / max(step.peak, 1)
+    alloc_overhead = max(_MIN_ALLOC_OVERHEAD, min(measured_ratio, _MAX_ALLOC_OVERHEAD))
+    return int(reserved_ceiling / alloc_overhead)
+
+
+def _solve_uncheckpoint_knapsack(costs: list[int], values: list[int], capacity: int) -> list[int]:
+    """Deterministic 0-1 knapsack maximizing saved recompute_us within ``capacity`` bytes.
+
+    Compares a conservative-ceiling quantized DP (never exceeding ``capacity``) against a density-sorted
+    greedy solution and returns the strictly higher-value subset of layer indices to uncheckpoint.
+    """
+    n = len(costs)
+    if n == 0 or capacity < 0:
+        return []
+
+    # Zero-cost layers (no net extra bytes) are always uncheckpointed first.
+    free_indices = [i for i in range(n) if costs[i] <= 0]
+    items = [i for i in range(n) if 0 < costs[i] <= capacity]
+    if not items:
+        return free_indices
+
+    # 1. Greedy by (value / cost, -cost, -index) descending.
+    greedy_order = sorted(items, key=lambda i: (-values[i] / costs[i], costs[i], i))
+    greedy_pick: list[int] = []
+    greedy_cost = 0
+    greedy_val = 0
+    for i in greedy_order:
+        if greedy_cost + costs[i] <= capacity:
+            greedy_pick.append(i)
+            greedy_cost += costs[i]
+            greedy_val += values[i]
+
+    # 2. Quantized 0-1 DP with ceiling weights so any DP pick is guaranteed <= capacity bytes.
+    unit = max(1, capacity // _KNAPSACK_BUCKETS)
+    cap_u = capacity // unit
+    dp_val = [0] * (cap_u + 1)
+    # Track chosen bitmask per capacity bucket (Python int bitmask handles arbitrary layer counts).
+    dp_mask = [0] * (cap_u + 1)
+    for bit_pos, item_idx in enumerate(items):
+        w = (costs[item_idx] + unit - 1) // unit
+        if w > cap_u:
+            continue
+        v = values[item_idx]
+        bit = 1 << bit_pos
+        for c in range(cap_u, w - 1, -1):
+            cand = dp_val[c - w] + v
+            if cand > dp_val[c]:
+                dp_val[c] = cand
+                dp_mask[c] = dp_mask[c - w] | bit
+
+    best_c = max(range(cap_u + 1), key=lambda c: dp_val[c])
+    dp_pick = [items[bit_pos] for bit_pos in range(len(items)) if dp_mask[best_c] & (1 << bit_pos)]
+    dp_total_cost = sum(costs[i] for i in dp_pick)
+    dp_total_val = sum(values[i] for i in dp_pick)
+
+    chosen = dp_pick if (dp_total_cost <= capacity and dp_total_val > greedy_val) else greedy_pick
+    return sorted(free_indices + chosen)
+
+
+def resolve_heterogeneous_policy(
+    step: HeterogeneousStepMemory,
+    budget_bytes: int,
+    *,
+    ep_group_size: int,
+    max_tokens: int | None = None,
+) -> tuple[tuple[bool, ...], int]:
+    """Select per-layer checkpointing flags (``True`` = keep checkpointed, ``False`` = uncheckpoint) maximizing
+    eliminated recompute microseconds within ``budget_bytes``, with worst-case ``max_tokens`` and EP skew margins."""
+    num_layers = len(step.layers)
+    if num_layers == 0:
+        return (), step.peak
+
+    seq_scale = 1.0
+    if max_tokens is not None and max_tokens > 0 and step.measured_tokens > 0 and max_tokens > step.measured_tokens:
+        seq_scale = max_tokens / step.measured_tokens
+
+    costs: list[int] = []
+    values: list[int] = []
+    max_recompute = 0
+    for layer in step.layers:
+        raw_extra = max(0, layer.recompute_bytes - layer.input_bytes)
+        skew = EP_MOE_SKEW_FACTOR if (ep_group_size > 1 and layer.is_moe) else 1.0
+        costs.append(int(math.ceil(raw_extra * seq_scale * skew)))
+        values.append(max(1, layer.recompute_us))
+        max_recompute = max(max_recompute, layer.recompute_bytes)
+
+    head = step.head_phase_peak if step.head_phase_peak > 0 else step.backward_peak
+
+    # Fast path: if all layers fit uncheckpointed, backward loses its recompute spike entirely.
+    all_extra = sum(costs)
+    pred_all = max(head + all_extra, step.peak)
+    if pred_all <= budget_bytes:
+        return (False,) * num_layers, pred_all
+
+    # Reserve room for the worst remaining checkpointed layer's recompute spike on top of head_phase_peak.
+    capacity = max(0, budget_bytes - head - max_recompute)
+    uncheckpointed = set(_solve_uncheckpoint_knapsack(costs, values, capacity))
+    checkpoint_mask = tuple(i not in uncheckpointed for i in range(num_layers))
+    chosen_extra = sum(costs[i] for i in uncheckpointed)
+    rem_recompute = max((step.layers[i].recompute_bytes for i in range(num_layers) if i not in uncheckpointed), default=0)
+    predicted = step.peak if not uncheckpointed else max(head + chosen_extra + rem_recompute, step.peak)
+    return checkpoint_mask, predicted
+
+
+def apply_heterogeneous_checkpointing_policy(model: torch.nn.Module, checkpoint_mask: Sequence[bool]) -> int:
+    """Apply per-layer checkpointing flags in place without replacing scoped checkpoint functions."""
+    layers = plan_layers(model)
+    if len(layers) != len(checkpoint_mask):
+        raise RuntimeError(
+            f"Heterogeneous checkpointing mask length ({len(checkpoint_mask)}) does not match "
+            f"{type(model).__name__}'s {len(layers)} text decoder layers."
+        )
+    for layer, flag in zip(layers, checkpoint_mask, strict=True):
+        layer.gradient_checkpointing = bool(flag)
     return sum(layer.gradient_checkpointing for layer in layers)

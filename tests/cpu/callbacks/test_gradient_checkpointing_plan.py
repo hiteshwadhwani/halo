@@ -41,9 +41,14 @@ from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpoint
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
     DENSE_BUDGET_FRACTION,
+    EP_MOE_SKEW_FACTOR,
     GradientCheckpointingPlan,
+    HeterogeneousStepMemory,
+    LayerProfile,
     PlanContext,
     StepMemory,
+    adaptive_ineligibility_reasons,
+    adaptive_plan_budget_bytes,
     apply_checkpointing_policy,
     candidate_policies,
     checkpointed_layer_count,
@@ -53,6 +58,7 @@ from halo.models.gradient_checkpointing_plan import (
     recompute_floor_index,
     refusal_reasons,
     reject_unplannable_run,
+    resolve_heterogeneous_policy,
     resolve_policy,
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
@@ -963,6 +969,108 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
 def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, preprocessed_packed, vlm, packed_rows):
     captured = _sft_main_rows(tmp_path, yaml_body, preprocessed_packed=preprocessed_packed, vlm=vlm)
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
+
+
+def test_heterogeneous_knapsack_prefers_high_ms_per_byte():
+    gib = 1024**3
+    # 2 expensive Mamba layers (5ms, 1 GiB net), 2 cheap Attn layers (1ms, 2 GiB net), 2 medium MoE (3ms, 1 GiB net).
+    layers = (
+        LayerProfile(recompute_us=5000, recompute_bytes=2 * gib, input_bytes=1 * gib, is_moe=False),
+        LayerProfile(recompute_us=1000, recompute_bytes=3 * gib, input_bytes=1 * gib, is_moe=False),
+        LayerProfile(recompute_us=3000, recompute_bytes=2 * gib, input_bytes=1 * gib, is_moe=True),
+        LayerProfile(recompute_us=5000, recompute_bytes=2 * gib, input_bytes=1 * gib, is_moe=False),
+        LayerProfile(recompute_us=1000, recompute_bytes=3 * gib, input_bytes=1 * gib, is_moe=False),
+        LayerProfile(recompute_us=3000, recompute_bytes=2 * gib, input_bytes=1 * gib, is_moe=True),
+    )
+    step = HeterogeneousStepMemory(
+        peak=50 * gib,
+        head_phase_peak=50 * gib,
+        backward_peak=50 * gib,
+        reserved_peak=52 * gib,
+        non_torch_bytes=2 * gib,
+        measured_tokens=4096,
+        layers=layers,
+    )
+    # Head=50 GiB, max_recompute=3 GiB -> remaining spike reservation=3 GiB; budget=55.1 GiB leaves +2.1 GiB capacity
+    # -> must uncheckpoint both Mamba layers (indices 0 and 3) for 10ms saved.
+    mask, predicted = resolve_heterogeneous_policy(step, int(55.1 * gib), ep_group_size=8)
+    assert mask == (False, True, True, False, True, True)
+    assert predicted == 55 * gib
+
+
+def test_heterogeneous_policy_all_fit_drops_recompute_spike():
+    gib = 1024**3
+    layers = tuple(
+        LayerProfile(recompute_us=2000, recompute_bytes=2 * gib, input_bytes=1 * gib, is_moe=False) for _ in range(4)
+    )
+    # Backward peak is 60 GiB (includes 2 GiB recompute spike), head phase is 56 GiB.
+    # Uncheckpointing all 4 adds 4 GiB to head (60 GiB) and 4 - 2 = 2 GiB to backward (62 GiB).
+    step = HeterogeneousStepMemory(
+        peak=60 * gib,
+        head_phase_peak=56 * gib,
+        backward_peak=60 * gib,
+        reserved_peak=60 * gib,
+        non_torch_bytes=2 * gib,
+        measured_tokens=4096,
+        layers=layers,
+    )
+    mask, predicted = resolve_heterogeneous_policy(step, 60 * gib, ep_group_size=1)
+    assert mask == (False, False, False, False)
+    assert predicted == 60 * gib
+
+
+def test_heterogeneous_policy_applies_max_tokens_and_ep_moe_skew():
+    gib = 1024**3
+    # Measured at 2048 tokens, worst-case max_tokens=4096 (2x scale). MoE also carries 1.35x EP skew.
+    layers = (LayerProfile(recompute_us=4000, recompute_bytes=2 * gib, input_bytes=1 * gib, is_moe=True),)
+    step = HeterogeneousStepMemory(
+        peak=50 * gib,
+        head_phase_peak=50 * gib,
+        backward_peak=50 * gib,
+        reserved_peak=50 * gib,
+        non_torch_bytes=0,
+        measured_tokens=2048,
+        layers=layers,
+    )
+    # Effective cost = 1 GiB * 2.0 * 1.25 = 2.5 GiB. At +2.4 GiB budget it stays checkpointed; at +2.6 GiB it fits.
+    mask_tight, _ = resolve_heterogeneous_policy(step, int(52.4 * gib), ep_group_size=8, max_tokens=4096)
+    assert mask_tight == (True,)
+    mask_loose, predicted = resolve_heterogeneous_policy(step, int(52.6 * gib), ep_group_size=8, max_tokens=4096)
+    assert mask_loose == (False,)
+    expected_cost = int(1 * gib * 2.0 * EP_MOE_SKEW_FACTOR)
+    assert predicted == 50 * gib + expected_cost
+
+
+def test_adaptive_ineligibility_admits_bounded_unpacked():
+    ctx = PlanContext(
+        num_layers=8,
+        gradient_checkpointing=True,
+        every_n_layers_configured=False,
+        offload=False,
+        pp_size=1,
+        torch_compile=False,
+        trains_on_generated_rollouts=False,
+        auto_find_batch_size=False,
+        packed_rows=False,
+        multimodal_rows=False,
+        ep_group_size=8,
+        looped_layers=False,
+    )
+    assert adaptive_ineligibility_reasons(ctx, max_tokens=4096) == []
+    assert len(adaptive_ineligibility_reasons(ctx, max_tokens=None)) == 1
+    assert adaptive_plan_budget_bytes(
+        HeterogeneousStepMemory(
+            peak=40 * 1024**3,
+            head_phase_peak=40 * 1024**3,
+            backward_peak=40 * 1024**3,
+            reserved_peak=44 * 1024**3,
+            non_torch_bytes=4 * 1024**3,
+            measured_tokens=4096,
+            layers=(),
+        ),
+        total_device_bytes=140 * 1024**3,
+        ep_group_size=8,
+    ) > 85 * 1024**3
 
 
 if __name__ == "__main__":
