@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule
 
+from halo.kernels.fp32_out_linear import fp32_out_linear
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.config_fields import ROUTER_TOPK_FIELDS
 from halo.runtime.ranks import is_global_main_process
@@ -90,6 +91,11 @@ class EPRoutingMixin:
         whose own forward also selects."""
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(self._router_input(flat), self.gate.weight)
+
+    def _fp32_router_logits(self, flat: torch.Tensor) -> torch.Tensor:
+        """FP32 router logits from a bare linear gate, using BF16->FP32 Tensor-Core GEMM when ``HALO_FAST_ROUTER_MM``
+        is enabled and both operands are BF16 on CUDA."""
+        return fp32_out_linear(self._router_input(flat), self.gate.weight)
 
     def _upcast_router_to_fp32(self) -> None:
         if not self.fp32_router:

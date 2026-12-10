@@ -12,7 +12,7 @@ import torch.nn as nn
 import transformers.models.nemotron_h.modeling_nemotron_h as nm
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
-from halo.distributed.expert_parallel.families.nemotron_h import _BF16ToFP32Linear
+from halo.kernels.fp32_out_linear import fp32_out_linear
 from halo.kernels.gated_rms_norm import (
     fused_gated_rms_norm,
     gated_rms_norm_compiled_kernel_counts,
@@ -614,7 +614,7 @@ def test_deepep_triton_pad_and_fast_router_mm():
     yr = torch.nn.functional.linear(xr.float(), wr.float())
     yr.backward(dy)
     xt, wt = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
-    yt = _BF16ToFP32Linear.apply(xt, wt)
+    yt = fp32_out_linear(xt, wt, fast=True)
     yt.backward(dy)
     assert yt.dtype == torch.float32
     assert _rel_l2(yt, yr) < 1e-5

@@ -7,7 +7,6 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
@@ -49,9 +48,7 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 and scaled, as the upstream router; the weight is upcast too, since a loader may have cast it to the
         run dtype."""
-        with torch.amp.autocast("cuda", enabled=False):
-            logits = F.linear(flat.float(), self.gate.weight.float())
-        return logits * self.gate.output_multiplier
+        return self._fp32_router_logits(flat) * self.gate.output_multiplier
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
         return self.experts.post_expert_norm(super()._glu_ffn(x, proj))
