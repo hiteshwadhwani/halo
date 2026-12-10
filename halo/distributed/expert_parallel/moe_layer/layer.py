@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.grouped_mm import defer_grouped_mm_wgrad, uses_ep_bw_overlap
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -334,12 +335,25 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
+        wgrad_queue = (
+            []
+            if (
+                uses_ep_bw_overlap()
+                and self.ep_size > 1
+                and self._use_grouped_mm
+                and not self.ep_config.experts_fsdp_managed
+                and self.dispatcher.backend is not None
+                and self.dispatcher.backend.supports_async_dispatch_backward
+            )
+            else None
+        )
+
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self
+                flat, experts, weights, owner=self, wgrad_queue=wgrad_queue
             )
 
-        with self._perf("ep.expert_compute"):
+        with self._perf("ep.expert_compute"), defer_grouped_mm_wgrad(wgrad_queue):
             output = self._compute_experts(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
             )

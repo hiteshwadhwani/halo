@@ -249,6 +249,14 @@ class DeepEPBackend(ABC):
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``."""
 
+    @property
+    def supports_async_dispatch_backward(self) -> bool:
+        """Whether ``dispatch_backward_async`` launches non-blocking on DeepEP's comm stream."""
+        return False
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        raise NotImplementedError(f"{type(self).__name__} does not support async dispatch_backward")
+
     @abstractmethod
     def combine_forward(self, x, topk_weights, handle):
         """Combine → ``combined_x``."""
@@ -373,11 +381,26 @@ class _ElasticBackend(DeepEPBackend):
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
 
+    @property
+    def supports_async_dispatch_backward(self) -> bool:
+        return True
+
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        padded = self._pad(grad_recv_x)
+        grad_x, grad_w, event = self.buffer.combine(
+            padded,
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            async_with_compute_stream=True,
+        )
+        return self._slice(grad_x), grad_w, event, padded
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
