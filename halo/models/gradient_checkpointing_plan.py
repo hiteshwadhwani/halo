@@ -21,9 +21,9 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
-ADAPTIVE_EP_BUDGET_FRACTION = 0.94
+ADAPTIVE_EP_BUDGET_FRACTION = 0.95
 # Dropless EP routing skew margin applied to MoE layer activation costs when ep_group_size > 1.
-EP_MOE_SKEW_FACTOR = 1.10
+EP_MOE_SKEW_FACTOR = 1.05
 _MIN_ALLOC_OVERHEAD = 1.05
 _MAX_ALLOC_OVERHEAD = 1.07
 _KNAPSACK_BUCKETS = 2048
@@ -263,9 +263,7 @@ def adaptive_ineligibility_reasons(ctx: PlanContext, *, max_tokens: int | None) 
     return reasons
 
 
-def adaptive_plan_budget_bytes(
-    step: HeterogeneousStepMemory, total_device_bytes: int, ep_group_size: int
-) -> int:
+def adaptive_plan_budget_bytes(step: HeterogeneousStepMemory, total_device_bytes: int, ep_group_size: int) -> int:
     """Safe allocated-byte ceiling net of non-torch memory and bounded caching-allocator overhead."""
     fraction = ADAPTIVE_EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
     reserved_ceiling = max(0, int(total_device_bytes * fraction) - step.non_torch_bytes)
