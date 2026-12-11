@@ -13,6 +13,7 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nm
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
 from halo.kernels.fp32_out_linear import fp32_out_linear
+from halo.kernels.fused_rms_norm import fused_rms_norm, warm_fused_rms_norm_kernels
 from halo.kernels.gated_rms_norm import (
     fused_gated_rms_norm,
     gated_rms_norm_compiled_kernel_counts,
@@ -622,6 +623,39 @@ def test_deepep_triton_pad_and_fast_router_mm():
     assert _rel_l2(wt.grad, wr.grad) < 5e-3
 
 
+def test_fused_rms_norm_parity():
+    """Verify fused Triton RMSNorm matches NemotronHRMSNorm across bf16/fp32 inputs & weights."""
+    dev = torch.device("cuda")
+    warm_fused_rms_norm_kernels(dev, 2688, torch.bfloat16, 1e-5)
+    for x_dt, w_dt in ((torch.bfloat16, torch.bfloat16), (torch.float32, torch.bfloat16), (torch.bfloat16, torch.float32)):
+        torch.manual_seed(11)
+        x = torch.randn(3, 517, 2688, device=dev, dtype=x_dt)
+        w = torch.randn(2688, device=dev, dtype=w_dt)
+        dy = torch.randn_like(x)
+        xr, wr = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        norm_mod = nm.NemotronHRMSNorm(2688, eps=1e-5).to(device=dev, dtype=w_dt)
+        norm_mod.weight = nn.Parameter(wr)
+        with _env(HALO_FUSED_RMS_NORM="0"):
+            yr = norm_mod(xr)
+            yr.backward(dy)
+        xt, wt = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        yt = fused_rms_norm(xt, wt, 1e-5)
+        yt.backward(dy)
+        assert yt.dtype == yr.dtype
+        tol = 2e-3 if x_dt is torch.bfloat16 else 1e-5
+        assert _rel_l2(yt, yr) < tol
+        assert _rel_l2(xt.grad, xr.grad) < tol
+        assert _rel_l2(wt.grad, norm_mod.weight.grad) < (5e-3 if w_dt is torch.bfloat16 else 1e-5)
+
+    # Zero-row edge case.
+    z = torch.zeros(0, 2688, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    zw = torch.ones(2688, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    zo = fused_rms_norm(z, zw, 1e-5)
+    assert zo.shape == (0, 2688)
+    zo.sum().backward()
+    assert torch.equal(zw.grad, torch.zeros_like(zw))
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba_ssd", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -633,6 +667,7 @@ def run(ctx) -> dict:
     record_check(checks, "fast_triton_launch_bit_exact", test_fast_triton_launch_bit_exact)
     record_check(checks, "mamba_ssd_tensor_core_modes", test_mamba_ssd_tensor_core_modes)
     record_check(checks, "deepep_triton_pad_and_fast_router_mm", test_deepep_triton_pad_and_fast_router_mm)
+    record_check(checks, "fused_rms_norm_parity", test_fused_rms_norm_parity)
     return {"checks": checks}
 
 

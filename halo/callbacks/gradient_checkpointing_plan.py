@@ -467,13 +467,20 @@ class HeterogeneousStepProbe:
     def _measure(self, layer_idx: int, function: Callable, *args, **kwargs):
         if not in_backward_pass():
             self._in_backward_recompute = False
+            input_bytes = 0
             if args and isinstance(args[0], torch.Tensor):
                 hidden = args[0]
-                self._layer_inputs[layer_idx] = hidden.untyped_storage().nbytes()
+                input_bytes = hidden.untyped_storage().nbytes()
                 if layer_idx == 0:
                     tokens = hidden.shape[0] * hidden.shape[1] if hidden.ndim >= 2 else hidden.shape[0]
                     self._measured_tokens = max(self._measured_tokens, int(tokens))
-            return function(*args, **kwargs)
+            # Measure bytes retained across the checkpointed forward (e.g., RecomputeScope EP receive buffers),
+            # which are already inside head_phase_peak and disappear when the layer is uncheckpointed.
+            start_fwd = self._reader.allocated()
+            output = function(*args, **kwargs)
+            fwd_retained = max(0, self._reader.allocated() - start_fwd)
+            self._layer_inputs[layer_idx] = max(input_bytes, fwd_retained)
+            return output
         if not self._in_backward_recompute:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
             self._in_backward_recompute = True

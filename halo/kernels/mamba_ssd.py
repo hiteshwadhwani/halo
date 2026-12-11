@@ -1526,7 +1526,7 @@ class _MambaSSDScan(torch.autograd.Function):
             ),
             {"CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_L": block_l, "BLOCK_P": block_p},
             device_index=dev_idx,
-            tensor_count=5,
+            tensor_count=6,
         )
 
         B_g = torch.empty((batch, chunks, groups, chunk_size, state_size), device=x.device, dtype=gemm_dtype)
@@ -1751,7 +1751,16 @@ class _MambaSSDScan(torch.autograd.Function):
                 tensor_count=6,
             )
 
-        ctx.save_for_backward(x_c, dt_c, A_c, D_c, dA_cs, B_g, C_g, G_cb, u_h, u_dec_g, prev_states_g, y_off_noexp)
+        # Drop u_h, u_dec_g, and y_off_noexp on large token counts (-1.03 GiB/layer at 4096x11) and recompute them
+        # cheaply in backward (~0.22 ms/layer) so Adaptive GC can uncheckpoint many more full layers; keep them saved
+        # on small token counts (< 8192) where VRAM is plentiful and extra kernel launches hurt host-bound latency.
+        save_intermediates = (batch * length) < 8192
+        if save_intermediates:
+            ctx.save_for_backward(x_c, dt_c, A_c, D_c, dA_cs, B_g, C_g, G_cb, prev_states_g, u_h, u_dec_g, y_off_noexp)
+        else:
+            del u_h, u_dec_g, y_off_noexp
+            ctx.save_for_backward(x_c, dt_c, A_c, D_c, dA_cs, B_g, C_g, G_cb, prev_states_g)
+        ctx.save_intermediates = save_intermediates
         ctx.chunk_size = chunk_size
         ctx.matmul_mode = matmul_mode
         ctx.has_init = initial_states is not None
@@ -1773,7 +1782,11 @@ class _MambaSSDScan(torch.autograd.Function):
 
     @staticmethod
     def _backward_impl(ctx, dy, dfinal_state, matmul_mode: str):
-        x_c, dt_c, A_c, D_c, dA_cs, B_g, C_g, G_cb, u_h, u_dec_g, prev_states_g, y_off_noexp = ctx.saved_tensors
+        if ctx.save_intermediates:
+            x_c, dt_c, A_c, D_c, dA_cs, B_g, C_g, G_cb, prev_states_g, u_h, u_dec_g, y_off_noexp = ctx.saved_tensors
+        else:
+            x_c, dt_c, A_c, D_c, dA_cs, B_g, C_g, G_cb, prev_states_g = ctx.saved_tensors
+            u_h = u_dec_g = y_off_noexp = None
         gemm_dtype = torch.bfloat16 if matmul_mode == "bf16" else torch.float32
         matmul_mode_code = _MATMUL_MODE_CODE[matmul_mode]
         chunk_size = ctx.chunk_size
@@ -1799,6 +1812,10 @@ class _MambaSSDScan(torch.autograd.Function):
         x_sig = _stride_sig(x_c)
         dy_sig = _stride_sig(dy_c)
         dt_sig = _stride_sig(dt_c)
+        if y_off_noexp is None:
+            y_off_noexp = torch.bmm(C_g_3d, prev_states_g.view(bcg, state_size, hpg * head_dim)).view(
+                batch, chunks, groups, chunk_size, hpg, head_dim
+            )
         dy_h = torch.empty((batch, chunks, heads, chunk_size, head_dim), device=x_c.device, dtype=gemm_dtype)
         dy_exp_g = torch.empty(
             (batch, chunks, groups, chunk_size, hpg, head_dim), device=x_c.device, dtype=gemm_dtype
@@ -1864,6 +1881,7 @@ class _MambaSSDScan(torch.autograd.Function):
             tensor_count=8,
         )
         dD = dD_parts.sum(dim=(0, 2, 3))
+        del y_off_noexp
 
         dy_exp_3d = dy_exp_g.view(bcg, chunk_size, hpg * head_dim)
         dprev_g = _bmm_out_fp32(C_g_3d.transpose(1, 2), dy_exp_3d).view(
@@ -1970,9 +1988,58 @@ class _MambaSSDScan(torch.autograd.Function):
             )
             del M
 
+        if u_h is None or u_dec_g is None:
+            u_h = torch.empty((batch, chunks, heads, chunk_size, head_dim), device=x_c.device, dtype=gemm_dtype)
+            u_dec_g = torch.empty(
+                (batch, chunks, groups, chunk_size, hpg, head_dim), device=x_c.device, dtype=gemm_dtype
+            )
+            dA_cs_tmp = torch.empty_like(dA_cs)
+            launch_triton_fast(
+                _prep_fwd_kernel,
+                (batch, chunks, heads),
+                (x_c.dtype, dt_c.dtype, gemm_dtype, head_dim, chunk_size, hpg, block_l, block_p, x_sig, dt_sig),
+                (
+                    x_c,
+                    dt_c,
+                    A_c,
+                    dA_cs_tmp,
+                    u_h,
+                    u_dec_g,
+                    length,
+                    head_dim,
+                    x_c.stride(0),
+                    x_c.stride(1),
+                    x_c.stride(2),
+                    x_c.stride(3),
+                    dt_c.stride(0),
+                    dt_c.stride(1),
+                    dt_c.stride(2),
+                    dA_cs_tmp.stride(0),
+                    dA_cs_tmp.stride(1),
+                    dA_cs_tmp.stride(2),
+                    dA_cs_tmp.stride(3),
+                    u_h.stride(0),
+                    u_h.stride(1),
+                    u_h.stride(2),
+                    u_h.stride(3),
+                    u_h.stride(4),
+                    u_dec_g.stride(0),
+                    u_dec_g.stride(1),
+                    u_dec_g.stride(2),
+                    u_dec_g.stride(3),
+                    u_dec_g.stride(4),
+                    u_dec_g.stride(5),
+                ),
+                {"CHUNK_SIZE": chunk_size, "HPG": hpg, "BLOCK_L": block_l, "BLOCK_P": block_p},
+                device_index=dev_idx,
+                tensor_count=6,
+            )
+            del dA_cs_tmp
+
         dM_raw = torch.bmm(dy_h_3d, u_h.view(bch, chunk_size, head_dim).transpose(1, 2)).view(
             batch, chunks, heads, chunk_size, chunk_size
         )
+        del u_h
         dCB_g = torch.empty_like(G_cb)
         ddA_row_parts = torch.empty((batch, heads, chunks, chunk_size, num_lm), device=x_c.device, dtype=torch.float32)
         ddA_col_parts = torch.empty((batch, heads, chunks, chunk_size, num_lm), device=x_c.device, dtype=torch.float32)

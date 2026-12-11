@@ -21,11 +21,11 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
-ADAPTIVE_EP_BUDGET_FRACTION = 0.92
+ADAPTIVE_EP_BUDGET_FRACTION = 0.94
 # Dropless EP routing skew margin applied to MoE layer activation costs when ep_group_size > 1.
-EP_MOE_SKEW_FACTOR = 1.20
+EP_MOE_SKEW_FACTOR = 1.10
 _MIN_ALLOC_OVERHEAD = 1.05
-_MAX_ALLOC_OVERHEAD = 1.12
+_MAX_ALLOC_OVERHEAD = 1.07
 _KNAPSACK_BUCKETS = 2048
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"

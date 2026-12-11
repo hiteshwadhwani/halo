@@ -15,6 +15,7 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.fused_rms_norm import fused_rms_norm, uses_fused_rms_norm, warm_fused_rms_norm_kernels
 from halo.kernels.gated_rms_norm import (
     fused_gated_rms_norm,
     uses_nemotron_fused_gated_norm,
@@ -39,6 +40,7 @@ UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
 UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
 UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
+UPSTREAM_RMS_NORM_FORWARD = nemotron_modeling.NemotronHRMSNorm.forward
 UPSTREAM_RMS_NORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
@@ -248,6 +250,19 @@ def _patch_mamba_mixer() -> None:
     patch_layer_forward(mixer_cls, forward)
 
 
+def _patch_rms_norm() -> None:
+    norm_cls = nemotron_modeling.NemotronHRMSNorm
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states):
+        if hidden_states.is_cuda and uses_fused_rms_norm():
+            return fused_rms_norm(hidden_states, self.weight, self.variance_epsilon)
+        return original_forward(self, hidden_states)
+
+    patch_layer_forward(norm_cls, forward)
+
+
 def _patch_gated_rms_norm() -> None:
     norm_cls = nemotron_modeling.NemotronHRMSNormGated
     original_forward = norm_cls.forward
@@ -262,13 +277,15 @@ def _patch_gated_rms_norm() -> None:
 
 
 def _warm_nemotron_mamba_kernels(model: nn.Module) -> None:
-    """Compile opt-in Nemotron-H Mamba SSD and grouped gated RMSNorm kernels at load time."""
+    """Compile opt-in Nemotron-H Mamba SSD, RMSNorm, and grouped gated RMSNorm kernels at load time."""
     warm_ssd = uses_mamba_ssd_kernel()
     warm_norm = uses_nemotron_fused_gated_norm()
-    if not (warm_ssd or warm_norm):
+    warm_rms = uses_fused_rms_norm()
+    if not (warm_ssd or warm_norm or warm_rms):
         return
     seen_ssd: set[tuple] = set()
     seen_norm: set[tuple] = set()
+    seen_rms: set[tuple] = set()
     for module in model.modules():
         if warm_ssd and isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
             param = module.in_proj.weight
@@ -292,6 +309,13 @@ def _warm_nemotron_mamba_kernels(model: nn.Module) -> None:
                 if key not in seen_norm:
                     seen_norm.add(key)
                     warm_gated_rms_norm_kernels(*key)
+        if warm_rms and isinstance(module, nemotron_modeling.NemotronHRMSNorm):
+            weight = module.weight
+            if weight.device.type == "cuda":
+                key = (weight.device, weight.numel(), weight.dtype, module.variance_epsilon)
+                if key not in seen_rms:
+                    seen_rms.add(key)
+                    warm_fused_rms_norm_kernels(*key)
 
 
 def _require_peft_mamba_target_check():
@@ -383,6 +407,9 @@ def apply_nemotron_h_patches() -> None:
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
     verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNorm.forward, ("self", "hidden_states"), patch
+    )
+    verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
@@ -391,6 +418,7 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_rms_norm()
     _patch_gated_rms_norm()
     register_kernel_warmup(_warm_nemotron_mamba_kernels)
     _patch_radio_layer_scale()
