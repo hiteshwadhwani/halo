@@ -21,10 +21,10 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
-ADAPTIVE_EP_BUDGET_FRACTION = 0.88
+ADAPTIVE_EP_BUDGET_FRACTION = 0.92
 # Dropless EP routing skew margin applied to MoE layer activation costs when ep_group_size > 1.
 EP_MOE_SKEW_FACTOR = 1.20
-_MIN_ALLOC_OVERHEAD = 1.08
+_MIN_ALLOC_OVERHEAD = 1.05
 _MAX_ALLOC_OVERHEAD = 1.12
 _KNAPSACK_BUCKETS = 2048
 PLAN_OFF_REMEDY = (

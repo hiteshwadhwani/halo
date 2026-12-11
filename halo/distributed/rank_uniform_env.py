@@ -14,6 +14,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_GPU_TIMEOUT_S,
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
+    EP_BUFFER_BACKEND_OVERRIDE,
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
@@ -38,6 +39,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,
+        "HALO_EP_BUFFER_BACKEND": EP_BUFFER_BACKEND_OVERRIDE or None,
         "HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK": GIN_MAX_TOKENS_PER_RANK,
         # In the operator's unit, so a divergence message names a value they can grep for.
         "HALO_GRAD_BUCKET_MB": GRAD_BUCKET_MB,

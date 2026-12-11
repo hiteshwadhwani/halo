@@ -17,6 +17,8 @@ import torch.distributed as dist
 
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep.capacity import (
+    DEEPEP_V1_CONFIG_RANKS,
+    DEEPEP_V1_MAX_NVL_PEERS,
     arena_capacity,
     capacity_scope,
     ep_dispatch_capacity,
@@ -28,8 +30,10 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_DEFAULT_GPU_TIMEOUT_S,
     DEEPEP_DEFAULT_INTERNODE_NUM_SMS,
     DEEPEP_GPU_TIMEOUT_S,
+    DEEPEP_LEGACY_DEFAULT_NUM_SMS,
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
+    EP_BUFFER_BACKEND_OVERRIDE,
     EP_CAPACITY_DEDUP,
 )
 from halo.kernels.pad_last_dim import pad_last_dim_zero, uses_deepep_triton_pad, warm_pad_last_dim_zero
@@ -490,7 +494,11 @@ class _LegacyBackend(DeepEPBackend):
                     f"HALO_DEEPEP_NUM_SMS={DEEPEP_NUM_SMS} must be even on ep_buffer_backend='legacy' "
                     f"(DeepEP V1 splits SMs into send/recv channel pairs)."
                 )
-            buffer_cls.set_num_sms(DEEPEP_NUM_SMS)
+            num_sms = DEEPEP_NUM_SMS
+        else:
+            sm_count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+            num_sms = min(DEEPEP_LEGACY_DEFAULT_NUM_SMS, max(20, (sm_count // 2) & ~1))
+        buffer_cls.set_num_sms(num_sms)
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
@@ -530,12 +538,28 @@ class _LegacyBackend(DeepEPBackend):
         return grad_x
 
 
+def _can_use_intranode_legacy(dispatcher: DeepEPDispatcher) -> bool:
+    """Whether ``dispatcher`` is a single-node NVLink EP group supported by DeepEP V1's tuned Config tables."""
+    gpus_per_node = get_local_world_size()
+    return (
+        not dispatcher.spans_domains
+        and dispatcher.ep_size <= DEEPEP_V1_MAX_NVL_PEERS
+        and dispatcher.ep_size <= gpus_per_node
+        and dispatcher.ep_size in DEEPEP_V1_CONFIG_RANKS
+    )
+
+
 def build_ep_backend(dispatcher: DeepEPDispatcher, backend: str) -> DeepEPBackend:
     """A legacy one is checked against the dispatch group first, the backstop for a hand-built ``EPConfig``."""
-    if backend not in get_args(EPBufferBackend):
+    effective = EP_BUFFER_BACKEND_OVERRIDE or backend
+    if effective not in get_args(EPBufferBackend):
         expected = ", ".join(repr(name) for name in sorted(get_args(EPBufferBackend)))
-        raise ValueError(f"Unknown ep_buffer_backend={backend!r}; expected one of {expected}.")
-    if backend != "legacy":
+        raise ValueError(f"Unknown ep_buffer_backend={effective!r}; expected one of {expected}.")
+    if effective == "elastic":
+        return _ElasticBackend(dispatcher)
+    if effective == "auto":
+        if _can_use_intranode_legacy(dispatcher):
+            return _LegacyBackend(dispatcher)
         return _ElasticBackend(dispatcher)
     reject_legacy_backend_topology(
         dispatcher.ep_size,

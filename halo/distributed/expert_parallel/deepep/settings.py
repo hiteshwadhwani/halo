@@ -1,7 +1,7 @@
 """Job-wide DeepEP knobs, read once from the environment. Imports no backend or process group, so the rank-uniform
 check reads them without loading DeepEP, and a test reloads this module alone to re-resolve them."""
 
-from halo.env import env_flag, env_non_negative_int, env_positive_int
+from halo.env import env_flag, env_non_negative_int, env_positive_int, env_str
 
 # 0 restores the per-layer capacity all-reduce, for a model whose later MoE layers dispatch more
 # tokens than its first.
@@ -18,3 +18,7 @@ DEEPEP_NUM_SMS = env_non_negative_int("HALO_DEEPEP_NUM_SMS", 0)
 DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)
 # SM count when get_theoretical_num_sms divides by zero on an inter-node Blackwell topology.
 DEEPEP_DEFAULT_INTERNODE_NUM_SMS = 24
+# Default SM count cap for intranode V1 legacy Buffer when HALO_DEEPEP_NUM_SMS=0 (must be even).
+DEEPEP_LEGACY_DEFAULT_NUM_SMS = 64
+# Optional override for ep_buffer_backend ("auto", "elastic", "legacy"); empty respects config.
+EP_BUFFER_BACKEND_OVERRIDE = env_str("HALO_EP_BUFFER_BACKEND", "").strip().lower()

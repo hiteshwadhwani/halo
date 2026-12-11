@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import distributed_c10d as c10d
 
-from halo.env import nccl_timeout
+from halo.env import env_flag, nccl_timeout
 from halo.runtime.filesystem import resolve_shared_filesystem_consensus
 from halo.runtime.ranks import (
     get_local_rank,
@@ -73,6 +73,30 @@ def _require_rendezvous_env() -> None:
     )
 
 
+def _configure_cuda_allocator_and_nccl() -> None:
+    """Apply safe Hopper+ allocator and NVLS defaults before first CUDA allocation and NCCL init."""
+    if not torch.cuda.is_available():
+        return
+    if (
+        env_flag("HALO_AUTO_EXPANDABLE_SEGMENTS", True)
+        and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+        and not os.environ.get("PYTORCH_ALLOC_CONF")
+        and hasattr(torch._C, "_accelerator_setAllocatorSettings")
+    ):
+        try:
+            torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+        except Exception:
+            logger.debug("Could not apply expandable_segments:True allocator setting", exc_info=True)
+    if env_flag("HALO_AUTO_NCCL_NVLS", True):
+        try:
+            major, _ = torch.cuda.get_device_capability(get_local_rank())
+        except Exception:
+            major = 0
+        if major >= 9:
+            os.environ.setdefault("NCCL_NVLS_ENABLE", "1")
+            os.environ.setdefault("NCCL_ALGO", "NVLS,Ring,Tree")
+
+
 def init_distributed(backend: str = "nccl") -> bool:
     """COLLECTIVE: init the default process group, bind this rank's CUDA device, agree the shared-filesystem flags;
     return whether it initialized. No-op for a lone process; an existing group (``accelerate launch``) still gets the
@@ -103,6 +127,7 @@ def init_distributed(backend: str = "nccl") -> bool:
         # Bare srun sets only SLURM_*; c10d's env:// handler raises without RANK / WORLD_SIZE.
         kwargs.update(rank=launcher_global_rank(), world_size=world)
     if backend == "nccl" and torch.cuda.is_available():
+        _configure_cuda_allocator_and_nccl()
         # Pre-init, is_global_main_process() is true on every rank.
         if os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") != "1" and launcher_global_rank() == 0:
             logger.warning(

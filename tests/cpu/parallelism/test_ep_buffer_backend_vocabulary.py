@@ -9,9 +9,9 @@ import pytest
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep import backends as backends_mod
 
-# "auto" is the elastic default.
-_SELECTED = {
-    "auto": backends_mod._ElasticBackend,
+# "auto" selects intranode V1 legacy on valid node-local topologies and falls back to elastic across nodes.
+_SELECTED_INTRANODE = {
+    "auto": backends_mod._LegacyBackend,
     "elastic": backends_mod._ElasticBackend,
     "legacy": backends_mod._LegacyBackend,
 }
@@ -25,10 +25,25 @@ class _Dispatcher:
     spans_domains = False
 
 
+class _CrossNodeDispatcher:
+    """A cross-node ep8 dispatch group."""
+
+    hidden_dim = 256
+    ep_size = 8
+    spans_domains = True
+
+
 @pytest.mark.parametrize("name", get_args(EPBufferBackend))
 def test_the_factory_builds_every_name_in_the_vocabulary(monkeypatch, name):
     monkeypatch.setattr(backends_mod, "get_local_world_size", lambda: 8)
-    assert type(backends_mod.build_ep_backend(_Dispatcher(), name)) is _SELECTED[name]
+    monkeypatch.setattr(backends_mod, "EP_BUFFER_BACKEND_OVERRIDE", "")
+    assert type(backends_mod.build_ep_backend(_Dispatcher(), name)) is _SELECTED_INTRANODE[name]
+
+
+def test_auto_falls_back_to_elastic_across_nodes(monkeypatch):
+    monkeypatch.setattr(backends_mod, "get_local_world_size", lambda: 8)
+    monkeypatch.setattr(backends_mod, "EP_BUFFER_BACKEND_OVERRIDE", "")
+    assert type(backends_mod.build_ep_backend(_CrossNodeDispatcher(), "auto")) is backends_mod._ElasticBackend
 
 
 def test_an_unknown_name_is_refused_with_the_vocabulary():

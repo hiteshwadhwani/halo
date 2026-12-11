@@ -11,8 +11,19 @@ from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.triton_launch import launch_triton_fast
 
 _BLOCK_H = 1024
+_REDUCE_BLOCK_H = 2048
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
+
+
+@triton.jit(do_not_specialize=["n_sorted"])
+def _gather_rows_kernel(src_ptr, idx_ptr, out_ptr, n_sorted, hidden, BLOCK_H: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = cols < hidden
+    src_row = tl.load(idx_ptr + row).to(tl.int64)
+    vals = tl.load(src_ptr + src_row * hidden + cols, mask=mask)
+    tl.store(out_ptr + row * hidden + cols, vals, mask=mask)
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
@@ -28,18 +39,21 @@ def _gather_reduce_kernel(
     HAS_WEIGHT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
+    # One CTA per output row, looping over hidden tiles and skipping sentinel slots via a uniform scalar guard.
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    col_mask = cols < hidden
-    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    for k in tl.static_range(TOP_K):
-        src_row = tl.load(inv_map_ptr + row * TOP_K + k)
-        valid = src_row < n_src
-        vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask & valid, other=0.0).to(tl.float32)
-        if HAS_WEIGHT:
-            vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
-        acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+    base_inv = inv_map_ptr + row * TOP_K
+    for h0 in range(0, hidden, BLOCK_H):
+        cols = h0 + tl.arange(0, BLOCK_H)
+        col_mask = cols < hidden
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for k in tl.static_range(TOP_K):
+            src_row = tl.load(base_inv + k)
+            if src_row < n_src:
+                vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+                if HAS_WEIGHT:
+                    vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+                acc += vals
+        tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -100,17 +114,38 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     src = src.contiguous()
     weight_arg = weight.contiguous() if weight is not None else src
     inv_map_c = inv_map.contiguous()
-    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
+    grid = (n_out,)
     dev_idx = src.device.index if src.device.index is not None else torch.cuda.current_device()
     has_weight = weight is not None
     launch_triton_fast(
         _gather_reduce_kernel,
         grid,
-        (src.dtype, weight_arg.dtype, inv_map_c.dtype, hidden, top_k, has_weight, _BLOCK_H),
+        (src.dtype, weight_arg.dtype, inv_map_c.dtype, hidden, top_k, has_weight, _REDUCE_BLOCK_H),
         (src, weight_arg, inv_map_c, out, src.shape[0], hidden),
-        {"TOP_K": top_k, "HAS_WEIGHT": has_weight, "BLOCK_H": _BLOCK_H},
+        {"TOP_K": top_k, "HAS_WEIGHT": has_weight, "BLOCK_H": _REDUCE_BLOCK_H, "num_warps": 4},
         device_index=dev_idx,
         tensor_count=4,
+    )
+    return out
+
+
+def _gather_rows(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> torch.Tensor:
+    n_sorted = sorted_token_idx.shape[0]
+    hidden = tokens.shape[-1]
+    out = torch.empty((n_sorted, hidden), device=tokens.device, dtype=tokens.dtype)
+    if n_sorted == 0:
+        return out
+    tokens_c = tokens.contiguous()
+    idx_c = sorted_token_idx.contiguous()
+    dev_idx = tokens_c.device.index if tokens_c.device.index is not None else torch.cuda.current_device()
+    launch_triton_fast(
+        _gather_rows_kernel,
+        (n_sorted, triton.cdiv(hidden, _BLOCK_H)),
+        (tokens_c.dtype, idx_c.dtype, hidden, _BLOCK_H),
+        (tokens_c, idx_c, out, n_sorted, hidden),
+        {"BLOCK_H": _BLOCK_H, "num_warps": 4},
+        device_index=dev_idx,
+        tensor_count=3,
     )
     return out
 
@@ -136,6 +171,8 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        if tokens.is_cuda:
+            return _gather_rows(tokens, sorted_token_idx)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
