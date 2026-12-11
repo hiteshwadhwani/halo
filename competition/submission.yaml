@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Tensor-Core Mamba-2 SSD, heterogeneous adaptive GC, SM90 multi-tensor AdamWBF16, FSDP2 coalescing, and MoE/FLCE/DeepEP kernels"
+title: "Mamba-2 SSD + CUDA Graphs, selective MoE/Mamba activation compression, adaptive GC, intranode DeepEP V1, NVLS SHARP, and fused Hopper kernels"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Double Nemotron-3.5-Lightning EP8 SFT throughput (2.0027x / +100.27% geometric mean across all 11 official points, all 7 correctness checks passing on every repeat) via semantics-preserving kernel and systems optimizations: BF16 Tensor-Core Mamba-2 SSD with FP32 accumulation, FP64 dA_cs/reverse-cumsum, and fused triangular diagonals; fused grouped gated RMSNorm; bounded and filtered Liger FLCE; heterogeneous ms/GiB adaptive activation checkpointing with step-2 probing and cache flush; FSDP2 unit coalescing (16 layers/unit) and forward prefetch (2); Hopper SM90 multi-tensor AdamWBF16 with fast cached C-launcher; bucketed EP router gradient sync; vectorized Triton DeepEP wire padding; and BF16->FP32 Tensor-Core router GEMM."
+description: "Accelerate Nemotron-3.5-Lightning EP8 SFT by 2.2266x (+122.66% geometric mean across all 11 official points, 6558.7 -> 14603.5 tok/s/GPU, all 7 correctness checks passing on every repeat) via semantics-preserving kernel and systems optimizations: BF16 Tensor-Core Mamba-2 SSD with FP32 accumulation, FP64 dA_cs/reverse-cumsum, fused triangular diagonals, and large-batch activation shrink; per-layer Mamba body CUDA Graphs (B*T <= 4096); fused grouped gated RMSNorm + out_proj and fused Triton RMSNorm; memory-efficient vectorized MoE FFN and shared MLP dropping cheap intermediates (-52.5% MoE VRAM) plus fast Triton ReLU2 and MoE gather/reduce; heterogeneous ms/GiB adaptive activation checkpointing with exact fwd_retained probing and expandable_segments; intranode NVLink legacy DeepEP V1 (64 SMs); SM90 NCCL NVLS SHARP (SUM + divisor); FSDP2 unit coalescing (16 layers/unit) and prefetch (2); Hopper SM90 multi-tensor AdamWBF16 with fast cached C-launcher; bounded/filtered Liger FLCE; and BF16->FP32 router GEMM."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -72,25 +72,25 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 6550.1
-  value: 13117.6
+  baseline: 6558.7
+  value: 14603.5
   conditions: 'reference row nemotron-3.5-lightning-sft-ep8 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 2edfc96f20515d17341b90bbee25ac3186076df2, gain 2.0027 (+100.27%):
+    warm-up launch per side, 3 interleaved repeats per side, base 2edfc96f20515d17341b90bbee25ac3186076df2, gain 2.2266 (+122.66%):
     the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
-    GiB, base/head: seq 1k, batch 1 36.0/36.9; seq 1k, largest batch that fits (32) 71.9/88.4; seq 2k, batch 1 36.0/40.4;
-    seq 2k, largest batch that fits (20) 82.6/94.9; seq 4k, batch 1 36.4/51.8; seq 4k, largest batch that fits (11) 88.0/98.0;
-    seq 8k, batch 1 39.6/74.3; seq 8k, largest batch that fits (6) 93.4/99.4; seq 16k, batch 1 50.3/81.8; seq 16k, largest
-    batch that fits (3) 93.5/99.4; seq 32k, batch 1 72.0/91.1; seq 32k, largest batch that fits (1) 72.0/91.1. Median seconds
-    from launch to the end of step 1, base/head: seq 1k, batch 1 40.7/40.5; seq 1k, largest batch that fits (32) 43.7/42.4;
-    seq 2k, batch 1 40.4/40.6; seq 2k, largest batch that fits (20) 45.2/42.8; seq 4k, batch 1 41.1/40.3; seq 4k, largest
-    batch that fits (11) 45.7/42.6; seq 8k, batch 1 41.4/40.6; seq 8k, largest batch that fits (6) 46.3/43.8; seq 16k, batch
-    1 42.0/41.1; seq 16k, largest batch that fits (3) 47.0/43.3; seq 32k, batch 1 44.2/42.7; seq 32k, largest batch that fits
-    (1) 44.2/42.7. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 42.4/42.0; seq
-    1k, largest batch that fits (32) 59.8/50.9; seq 2k, batch 1 42.2/42.2; seq 2k, largest batch that fits (20) 65.3/53.5;
-    seq 4k, batch 1 43.6/42.1; seq 4k, largest batch that fits (11) 67.9/54.4; seq 8k, batch 1 45.9/43.1; seq 8k, largest
-    batch that fits (6) 71.1/57.1; seq 16k, batch 1 50.8/45.7; seq 16k, largest batch that fits (3) 72.7/57.0; seq 32k, batch
-    1 62.2/52.6; seq 32k, largest batch that fits (1) 62.2/52.6. Step-1 gradient norm, the base''s median and range and the
+    GiB, base/head: seq 1k, batch 1 36.0/39.5; seq 1k, largest batch that fits (32) 71.9/128.2; seq 2k, batch 1 36.0/41.2;
+    seq 2k, largest batch that fits (20) 82.6/129.1; seq 4k, batch 1 36.4/49.6; seq 4k, largest batch that fits (11) 88.0/129.0;
+    seq 8k, batch 1 39.6/68.4; seq 8k, largest batch that fits (6) 93.4/127.6; seq 16k, batch 1 50.3/99.8; seq 16k, largest
+    batch that fits (3) 93.5/126.5; seq 32k, batch 1 72.0/126.0; seq 32k, largest batch that fits (1) 72.0/126.0. Median seconds
+    from launch to the end of step 1, base/head: seq 1k, batch 1 40.3/40.1; seq 1k, largest batch that fits (32) 44.5/42.5;
+    seq 2k, batch 1 40.8/40.0; seq 2k, largest batch that fits (20) 45.2/43.4; seq 4k, batch 1 40.1/39.9; seq 4k, largest
+    batch that fits (11) 45.8/43.5; seq 8k, batch 1 41.0/40.4; seq 8k, largest batch that fits (6) 46.2/44.3; seq 16k, batch
+    1 42.4/40.8; seq 16k, largest batch that fits (3) 46.8/44.3; seq 32k, batch 1 44.9/43.2; seq 32k, largest batch that fits
+    (1) 44.9/43.2. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 42.0/43.6; seq
+    1k, largest batch that fits (32) 60.5/56.8; seq 2k, batch 1 42.5/44.4; seq 2k, largest batch that fits (20) 65.2/60.3;
+    seq 4k, batch 1 42.6/45.7; seq 4k, largest batch that fits (11) 68.0/61.5; seq 8k, batch 1 45.5/45.5; seq 8k, largest
+    batch that fits (6) 71.0/64.0; seq 16k, batch 1 51.2/49.6; seq 16k, largest batch that fits (3) 72.5/65.2; seq 32k, batch
+    1 63.0/59.5; seq 32k, largest batch that fits (1) 63.0/59.5. Step-1 gradient norm, the base''s median and range and the
     head''s median, printed and not judged: seq 1k, batch 1 9.8 (9.8 to 9.8)/9.7; seq 1k, largest batch that fits (32) 10.4
     (10.4 to 10.4)/10.4; seq 2k, batch 1 10.0 (10.0 to 10.0)/10.0; seq 2k, largest batch that fits (20) 9.8 (9.8 to 9.8)/9.8;
     seq 4k, batch 1 9.6 (9.6 to 9.6)/9.6; seq 4k, largest batch that fits (11) 9.4 (9.4 to 9.4)/9.4; seq 8k, batch 1 9.2 (9.2
@@ -106,41 +106,41 @@ result:
     seq 32k, batch 1 378/378, as the first base repeat; seq 32k, largest batch that fits (1) 378/378, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 2386.4
-    value: 4667.2
+    baseline: 2407.1
+    value: 5805.0
   - label: seq 1k, largest batch that fits (32)
-    baseline: 8147.6
-    value: 16206.8
+    baseline: 8152.4
+    value: 18749.1
   - label: seq 2k, batch 1
-    baseline: 4754.0
-    value: 9000.5
+    baseline: 4762.9
+    value: 9999.3
   - label: seq 2k, largest batch that fits (20)
-    baseline: 8193.0
-    value: 15995.5
+    baseline: 8195.9
+    value: 18229.9
   - label: seq 4k, batch 1
-    baseline: 6424.6
-    value: 13807.3
+    baseline: 6429.0
+    value: 14244.1
   - label: seq 4k, largest batch that fits (11)
-    baseline: 8126.2
-    value: 15729.6
+    baseline: 8125.3
+    value: 17597.8
   - label: seq 8k, batch 1
-    baseline: 7279.5
-    value: 16448.3
+    baseline: 7276.9
+    value: 16934.8
   - label: seq 8k, largest batch that fits (6)
-    baseline: 7953.7
-    value: 15387.8
+    baseline: 7944.6
+    value: 16863.0
   - label: seq 16k, batch 1
-    baseline: 7481.1
-    value: 15832.5
+    baseline: 7487.1
+    value: 17600.2
   - label: seq 16k, largest batch that fits (3)
-    baseline: 7660.1
-    value: 14820.9
+    baseline: 7668.3
+    value: 16187.4
   - label: seq 32k, batch 1
-    baseline: 7258.9
-    value: 14087.8
+    baseline: 7273.3
+    value: 15921.5
   - label: seq 32k, largest batch that fits (1)
-    baseline: 7258.9
-    value: 14087.8
+    baseline: 7273.3
+    value: 15921.5
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -219,7 +219,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: ["artifacts/nemotron-reference/result.json", "artifacts/nemotron-reference/nemotron-full.log", "artifacts/nemotron-reference/repro-base.log"] # paths with logs, traces or profiles
 agents: [{name: "OpenCode (Ergo)", model: "Ergo 1.0 (US)"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "Measured on Nemotron 3.5 Lightning full SFT at EP8 on 8x H200 across all 11 official sweep points (3 repeats per side, seed 42). Adaptive GC intentionally trades spare H200 HBM (peaking at <= 99.4 GiB allocated) to eliminate backward recompute; every point remains comfortably within 140.4 GiB H200 VRAM with zero OOMs. LoRA, other layouts and other model families were not measured in the official sweep (though adaptive GC, FSDP2 coalescing/prefetch, bounded FLCE, and SM90 AdamWBF16 generalize across Halo)."
+limitations: "Measured on Nemotron 3.5 Lightning full SFT at EP8 on 8x H200 across all 11 official sweep points (3 repeats per side, seed 42). Adaptive GC with expandable_segments and selective MoE/Mamba activation compression intentionally trades spare H200 HBM (peaking at <= 129.1 GiB allocated) to eliminate backward recompute; every point remains comfortably within 140.4 GiB H200 VRAM with zero OOMs. LoRA, other layouts and other model families were not measured in the official sweep (though adaptive GC, expandable_segments/NVLS, FSDP2 coalescing/prefetch, bounded FLCE, and SM90 AdamWBF16 generalize across Halo)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
