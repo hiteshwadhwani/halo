@@ -10,10 +10,26 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from liger_kernel.ops import LigerReLUSquaredFunction
 from torch import nn
 
+from halo.kernels.moe_ffn import _relu2_bwd_recompute, _relu2_fwd
 from halo.kernels.triton_launch import launch_triton_fast
+
+
+class _FastReLUSquared(torch.autograd.Function):
+    """Bit-exact native-dtype ``relu(x) ** 2`` via Halo's fast-launch vectorized row-based Triton kernel."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+        x_c = x.contiguous()
+        ctx.save_for_backward(x_c)
+        return _relu2_fwd(x_c)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor) -> torch.Tensor:
+        (x_c,) = ctx.saved_tensors
+        _, dx = _relu2_bwd_recompute(x_c, dy.contiguous(), write_act=False)
+        return dx
 
 
 class FusedReLUSquared(nn.Module):
@@ -26,14 +42,12 @@ class FusedReLUSquared(nn.Module):
                     "FusedReLUSquared would change autocast's fp32 square; call it with autocast disabled, "
                     "as the routed EP expert path does."
                 )
-            return LigerReLUSquaredFunction.apply(x)
+            return _FastReLUSquared.apply(x)
         return F.relu(x).square()
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _autocast_relu2_fwd_kernel(
-    x_ptr, out_ptr, n_rows, stride, N_COLS: tl.constexpr, BLOCK_M: tl.constexpr
-):
+def _autocast_relu2_fwd_kernel(x_ptr, out_ptr, n_rows, stride, N_COLS: tl.constexpr, BLOCK_M: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_M)
     mask = cols < N_COLS
@@ -43,9 +57,7 @@ def _autocast_relu2_fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _autocast_relu2_bwd_kernel(
-    x_ptr, dy_ptr, dx_ptr, n_rows, stride, N_COLS: tl.constexpr, BLOCK_M: tl.constexpr
-):
+def _autocast_relu2_bwd_kernel(x_ptr, dy_ptr, dx_ptr, n_rows, stride, N_COLS: tl.constexpr, BLOCK_M: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_M)
     mask = cols < N_COLS
@@ -111,7 +123,7 @@ class AutocastReLUSquared(nn.Module):
             if x.dtype is not torch.bfloat16:
                 return F.relu(x).square()
             return _AutocastReLUSquared.apply(x)
-        return LigerReLUSquaredFunction.apply(x)
+        return _FastReLUSquared.apply(x)
 
 
 def warm_autocast_relu2(device: torch.device, dtype: torch.dtype, width: int) -> None:

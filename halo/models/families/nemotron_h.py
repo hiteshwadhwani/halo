@@ -14,7 +14,9 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from torch.distributed.tensor import DTensor
 
+from halo.env import env_flag
 from halo.kernels.fused_rms_norm import fused_rms_norm, uses_fused_rms_norm, warm_fused_rms_norm_kernels
 from halo.kernels.gated_rms_norm import (
     fused_gated_rms_norm,
@@ -23,7 +25,7 @@ from halo.kernels.gated_rms_norm import (
 )
 from halo.kernels.mamba_ssd import mamba_ssd_chunk_scan, uses_mamba_ssd_kernel, warm_mamba_ssd_kernels
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -35,6 +37,16 @@ logger = logging.getLogger(__name__)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
+# Small-batch token ceiling for per-layer Mamba body CUDA Graph capture (keeps graph memory <= ~13 GiB where >85 GiB HBM is free).
+_MAMBA_CUDAGRAPH_MAX_TOKENS = 4096
+_MAMBA_CUDAGRAPH_CACHE_LIMIT = 2
+
+
+def uses_mamba_cudagraph() -> bool:
+    """Whether small-batch uncheckpointed Nemotron-H Mamba bodies capture into per-layer CUDA Graphs."""
+    return env_flag("HALO_MAMBA_CUDAGRAPH", True)
+
+
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
@@ -227,6 +239,136 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+def _can_use_mamba_body_cudagraph(
+    mixer: nn.Module,
+    hidden_states: torch.Tensor,
+    cache,
+    attention_mask,
+    kwargs: dict,
+) -> bool:
+    if (
+        not uses_mamba_cudagraph()
+        or not mixer.training
+        or not torch.is_grad_enabled()
+        or cache is not None
+        or kwargs.get("seq_idx") is not None
+        or active_recompute_scope() is not None
+        or not hidden_states.is_cuda
+        or torch.cuda.is_current_stream_capturing()
+        or not uses_mamba_ssd_kernel()
+        or not uses_nemotron_fused_gated_norm()
+        or nemotron_modeling.causal_conv1d_fn is None
+        or not isinstance(mixer.norm, nemotron_modeling.NemotronHRMSNormGated)
+    ):
+        return False
+    if attention_mask is not None and not isinstance(attention_mask, torch.Tensor):
+        return False
+    batch_size, seq_len = hidden_states.shape[0], hidden_states.shape[1]
+    if seq_len <= 0 or batch_size * seq_len > _MAMBA_CUDAGRAPH_MAX_TOKENS:
+        return False
+    params = (mixer.conv1d.weight, mixer.conv1d.bias, mixer.A_log, mixer.dt_bias, mixer.D, mixer.norm.weight)
+    return not any(isinstance(p, DTensor) for p in params if p is not None)
+
+
+def _run_mamba_body_cudagraph(
+    mixer: nn.Module,
+    projected_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Run ``split -> causal_conv1d -> apply_mask -> mamba_ssd_chunk_scan -> fused_gated_rms_norm -> cast`` inside
+    a per-layer CUDA Graph (with its own isolated graph pool), eliminating ~24 ms of CPU dispatch on small batches."""
+    batch_size, seq_len = projected_states.shape[0], projected_states.shape[1]
+    conv_w = mixer.conv1d.weight.squeeze(1)
+    conv_b = mixer.conv1d.bias
+    has_conv_bias = conv_b is not None
+    # ``apply_mask_to_padding_states`` is a no-op when batch_size <= 1 or seq_len <= 1.
+    needs_mask = attention_mask is not None and batch_size > 1 and seq_len > 1
+    args_list: list[torch.Tensor] = [projected_states, conv_w]
+    if has_conv_bias:
+        args_list.append(conv_b)
+    args_list.extend((mixer.A_log, mixer.dt_bias, mixer.D, mixer.norm.weight))
+    if needs_mask:
+        args_list.append(attention_mask)
+    args = tuple(args_list)
+    key = (
+        batch_size,
+        seq_len,
+        out_dtype,
+        has_conv_bias,
+        needs_mask,
+        tuple((t.shape, t.dtype, t.requires_grad) for t in args),
+    )
+    cg_cache: dict = getattr(mixer, "_mamba_body_cg_cache", None)
+    if cg_cache is None:
+        cg_cache = {}
+        mixer._mamba_body_cg_cache = cg_cache
+    graphed = cg_cache.get(key)
+    if graphed is None:
+        if len(cg_cache) >= _MAMBA_CUDAGRAPH_CACHE_LIMIT:
+            cg_cache.clear()
+        intermediate_size = mixer.intermediate_size
+        conv_dim = mixer.conv_dim
+        num_heads = mixer.num_heads
+        head_dim = mixer.head_dim
+        n_groups = mixer.n_groups
+        state_size = mixer.ssm_state_size
+        chunk_size = mixer.chunk_size
+        gn = n_groups * state_size
+        activation = mixer.activation
+        time_step_limit = mixer.time_step_limit
+        group_size = mixer.norm.group_size
+        eps = mixer.norm.variance_epsilon
+        conv_fn = nemotron_modeling.causal_conv1d_fn
+        mask_fn = nemotron_modeling.apply_mask_to_padding_states
+
+        def _body(*body_args: torch.Tensor) -> torch.Tensor:
+            idx = 0
+            proj = body_args[idx]
+            idx += 1
+            cw = body_args[idx]
+            idx += 1
+            cb = body_args[idx] if has_conv_bias else None
+            if has_conv_bias:
+                idx += 1
+            a_log, dt_bias, d_param, norm_w = body_args[idx : idx + 4]
+            idx += 4
+            attn_m = body_args[idx] if needs_mask else None
+            gate, x_b_c, dt = proj.split([intermediate_size, conv_dim, num_heads], dim=-1)
+            x_b_c = conv_fn(x_b_c.transpose(1, 2), cw, cb, activation=activation).transpose(1, 2)
+            if needs_mask:
+                x_b_c = mask_fn(x_b_c, attn_m)
+            x, b_t, c_t = torch.split(x_b_c, [intermediate_size, gn, gn], dim=-1)
+            a_neg = -torch.exp(a_log.float())
+            with torch.amp.autocast("cuda", enabled=False):
+                y, _ = mamba_ssd_chunk_scan(
+                    x.view(batch_size, seq_len, num_heads, head_dim),
+                    dt,
+                    a_neg,
+                    b_t.view(batch_size, seq_len, n_groups, state_size),
+                    c_t.view(batch_size, seq_len, n_groups, state_size),
+                    chunk_size,
+                    d_param,
+                    dt_bias,
+                    None,
+                    True,
+                    time_step_limit,
+                )
+            out = fused_gated_rms_norm(
+                y.reshape(batch_size, seq_len, intermediate_size), gate, norm_w, group_size, eps
+            )
+            return out.to(out_dtype)
+
+        sample_args = tuple(t.detach().clone().requires_grad_(t.requires_grad) for t in args)
+        with torch.amp.autocast("cuda", enabled=False):
+            graphed = torch.cuda.make_graphed_callables(
+                _body, sample_args, num_warmup_iters=2, pool=torch.cuda.graph_pool_handle()
+            )
+        cg_cache[key] = graphed
+    with torch.amp.autocast("cuda", enabled=False):
+        return graphed(*args)
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -238,13 +380,18 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        if _can_use_mamba_body_cudagraph(self, hidden_states, cache, attention_mask, kwargs):
+            masked = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
+            projected_states = self.in_proj(masked)
+            scan_output = _run_mamba_body_cudagraph(self, projected_states, attention_mask, hidden_states.dtype)
+            return self.out_proj(scan_output)
+        return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
@@ -406,9 +553,7 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
-    verify_upstream_parameters(
-        nemotron_modeling.NemotronHRMSNorm.forward, ("self", "hidden_states"), patch
-    )
+    verify_upstream_parameters(nemotron_modeling.NemotronHRMSNorm.forward, ("self", "hidden_states"), patch)
     verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )

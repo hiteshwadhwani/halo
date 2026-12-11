@@ -45,7 +45,9 @@ def validate_gated_rms_norm_inputs(
     if not hidden_states.is_cuda:
         raise ValueError("fused_gated_rms_norm requires CUDA tensors; use the eager path on CPU.")
     if hidden_states.ndim < 1:
-        raise ValueError(f"fused_gated_rms_norm requires at least 1D hidden_states, got shape {tuple(hidden_states.shape)}.")
+        raise ValueError(
+            f"fused_gated_rms_norm requires at least 1D hidden_states, got shape {tuple(hidden_states.shape)}."
+        )
     hidden = hidden_states.shape[-1]
     if group_size < 1 or hidden % group_size != 0:
         raise ValueError(f"fused_gated_rms_norm requires hidden ({hidden}) divisible by group_size ({group_size}).")
@@ -87,14 +89,14 @@ def _gated_rms_norm_fwd_kernel(
     row = pid // N_GROUPS
     grp = pid % N_GROUPS
     col_off = grp * GROUP_SIZE
-    offs = tl.arange(0, BLOCK_G).to(tl.int64)
+    offs = tl.arange(0, BLOCK_G)
     mask = offs < GROUP_SIZE
 
-    x = tl.load(x_ptr + row * stride_x + col_off + offs, mask=mask, other=0.0).to(tl.float32)
-    w = tl.load(w_ptr + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load((x_ptr + row * stride_x + col_off) + offs, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load((w_ptr + col_off) + offs, mask=mask, other=0.0).to(tl.float32)
 
     if HAS_GATE:
-        g = tl.load(gate_ptr + row * stride_g + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load((gate_ptr + row * stride_g + col_off) + offs, mask=mask, other=0.0).to(tl.float32)
         xg = x * (g * tl.sigmoid(g))
     else:
         xg = x
@@ -109,7 +111,7 @@ def _gated_rms_norm_fwd_kernel(
     elif ROUND_MODE == 2:
         x_norm = x_norm.to(tl.float16).to(tl.float32)
 
-    tl.store(out_ptr + row * stride_o + col_off + offs, x_norm * w, mask=mask)
+    tl.store((out_ptr + row * stride_o + col_off) + offs, x_norm * w, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -139,20 +141,20 @@ def _gated_rms_norm_bwd_kernel(
     grp = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1).to(tl.int64)
     col_off = grp * GROUP_SIZE
-    offs = tl.arange(0, BLOCK_G).to(tl.int64)
+    offs = tl.arange(0, BLOCK_G)
     mask = offs < GROUP_SIZE
 
-    w = tl.load(w_ptr + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load((w_ptr + col_off) + offs, mask=mask, other=0.0).to(tl.float32)
     dw_acc = tl.zeros((BLOCK_G,), dtype=tl.float32)
 
     row = split
     while row < n_rows:
-        dy = tl.load(dy_ptr + row * stride_dy + col_off + offs, mask=mask, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + row * stride_x + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load((dy_ptr + row * stride_dy + col_off) + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load((x_ptr + row * stride_x + col_off) + offs, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row * N_GROUPS + grp).to(tl.float32)
 
         if HAS_GATE:
-            g = tl.load(gate_ptr + row * stride_g + col_off + offs, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load((gate_ptr + row * stride_g + col_off) + offs, mask=mask, other=0.0).to(tl.float32)
             g_sig = tl.sigmoid(g)
             g_silu = g * g_sig
             xg = x * g_silu
@@ -189,14 +191,14 @@ def _gated_rms_norm_bwd_kernel(
             dx = d_xg * g_silu
             d_silu = g_sig * (1.0 + g * (1.0 - g_sig))
             dg = d_xg * x * d_silu
-            tl.store(dgate_ptr + row * stride_dg + col_off + offs, dg, mask=mask)
+            tl.store((dgate_ptr + row * stride_dg + col_off) + offs, dg, mask=mask)
         else:
             dx = d_xg
 
-        tl.store(dx_ptr + row * stride_dx + col_off + offs, dx, mask=mask)
+        tl.store((dx_ptr + row * stride_dx + col_off) + offs, dx, mask=mask)
         row += NUM_SPLITS
 
-    tl.store(dw_part_ptr + split * (N_GROUPS * GROUP_SIZE) + col_off + offs, dw_acc, mask=mask)
+    tl.store((dw_part_ptr + split * (N_GROUPS * GROUP_SIZE) + col_off) + offs, dw_acc, mask=mask)
 
 
 class _FusedGroupedGatedRMSNorm(torch.autograd.Function):
@@ -232,7 +234,9 @@ class _FusedGroupedGatedRMSNorm(torch.autograd.Function):
         block_g = triton.next_power_of_2(group_size)
 
         if n_rows > 0:
-            dev_idx = hidden_states.device.index if hidden_states.device.index is not None else torch.cuda.current_device()
+            dev_idx = (
+                hidden_states.device.index if hidden_states.device.index is not None else torch.cuda.current_device()
+            )
             launch_triton_fast(
                 _gated_rms_norm_fwd_kernel,
                 (n_rows * n_groups,),

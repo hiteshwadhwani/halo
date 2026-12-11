@@ -55,14 +55,16 @@ def _rms_norm_fwd_kernel(
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, BLOCK_H).to(tl.int64)
+    offs = tl.arange(0, BLOCK_H)
     mask = offs < HIDDEN
-    x = tl.load(x_ptr + row * stride_x + offs, mask=mask, other=0.0).to(tl.float32)
+    x_row = x_ptr + row * stride_x
+    o_row = out_ptr + row * stride_o
+    x = tl.load(x_row + offs, mask=mask, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     var = tl.sum(x * x, axis=0) / HIDDEN
     rstd = tl.rsqrt(var + eps)
     tl.store(rstd_ptr + row, rstd)
-    tl.store(out_ptr + row * stride_o + offs, (x * rstd) * w, mask=mask)
+    tl.store(o_row + offs, (x * rstd) * w, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -82,25 +84,25 @@ def _rms_norm_bwd_kernel(
     NUM_SPLITS: tl.constexpr,
 ):
     split = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, BLOCK_H).to(tl.int64)
+    offs = tl.arange(0, BLOCK_H)
     mask = offs < HIDDEN
     w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
     row = split
     while row < n_rows:
-        dy = tl.load(dy_ptr + row * stride_dy + offs, mask=mask, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + row * stride_x + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load((dy_ptr + row * stride_dy) + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load((x_ptr + row * stride_x) + offs, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row).to(tl.float32)
         x_norm = x * rstd
         dw_acc += dy * x_norm
         dy_w = dy * w
         dot = tl.sum(dy_w * x_norm, axis=0) / HIDDEN
         dx = rstd * (dy_w - x_norm * dot)
-        tl.store(dx_ptr + row * stride_dx + offs, dx, mask=mask)
+        tl.store((dx_ptr + row * stride_dx) + offs, dx, mask=mask)
         row += NUM_SPLITS
 
-    tl.store(dw_part_ptr + split * HIDDEN + offs, dw_acc, mask=mask)
+    tl.store((dw_part_ptr + split * HIDDEN) + offs, dw_acc, mask=mask)
 
 
 class _FusedRMSNorm(torch.autograd.Function):

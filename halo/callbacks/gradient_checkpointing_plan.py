@@ -410,7 +410,9 @@ class HeterogeneousStepProbe:
         self._layer_is_moe = [layer_is_moe(layer) for layer in layers]
         self._layer_inputs = [0] * self._num_layers
         self._layer_recompute_bytes: list[list[int]] = [[] for _ in range(self._num_layers)]
-        self._layer_events: list[list[tuple[torch.cuda.Event, torch.cuda.Event]]] = [[] for _ in range(self._num_layers)]
+        self._layer_events: list[list[tuple[torch.cuda.Event, torch.cuda.Event]]] = [
+            [] for _ in range(self._num_layers)
+        ]
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in layers}
         for idx, layer in enumerate(layers):
             layer._gradient_checkpointing_func = self._measuring(idx, self._checkpoint_funcs[layer])

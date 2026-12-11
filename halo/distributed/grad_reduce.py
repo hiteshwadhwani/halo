@@ -19,6 +19,8 @@ BUCKET_MAX_BYTES = GRAD_BUCKET_MB * 1024 * 1024
 def uses_ep_bucketed_router_sync() -> bool:
     """Whether single-group EP router and replicated grads defer to the post-backward bucketed FP32 all-reduce."""
     return env_flag("HALO_EP_BUCKETED_ROUTER_SYNC", True)
+
+
 # Buckets in flight: after backward the only latency to hide is the sweep's own framing (cat, fp32
 # upcast, scatter-back). Peak transient is this many flat buffers, 3x under ``fp32`` (bf16 flat + upcast).
 BUCKET_MAX_INFLIGHT = 2
@@ -157,6 +159,12 @@ def reduce_grads_bucketed(
     Every rank of ``group`` must pass matching shapes in the same order so chunk boundaries line up."""
     if not grads:
         return
+    # NCCL NVLS hardware multicast (SHARP) supports SUM but falls back to Ring on AVG; divide in-place after SUM.
+    if op == dist.ReduceOp.AVG and divisor is None and grads[0].is_cuda and dist.is_initialized():
+        group_size = dist.get_world_size(group)
+        if group_size > 1:
+            op = dist.ReduceOp.SUM
+            divisor = float(group_size)
     by_dtype: dict[torch.dtype, list[torch.Tensor]] = defaultdict(list)
     for grad in grads:
         by_dtype[grad.dtype].append(grad)

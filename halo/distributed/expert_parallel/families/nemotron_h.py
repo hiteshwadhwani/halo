@@ -131,7 +131,6 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             and hidden_states.is_cuda
             and hidden_states.dtype is torch.bfloat16
             and torch.is_grad_enabled()
-            and torch.is_autocast_enabled("cuda")
             and hidden_states.numel() // max(hidden_states.shape[-1], 1) >= SHARED_MLP_RECOMPUTE_MIN_TOKENS
             and isinstance(getattr(shared, "act_fn", None), AutocastReLUSquared)
             and type(getattr(shared, "up_proj", None)) is nn.Linear
@@ -145,7 +144,12 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             and not isinstance(shared.up_proj.weight, DTensor)
             and not isinstance(shared.down_proj.weight, DTensor)
         ):
-            return fused_shared_relu2_mlp(hidden_states, shared.up_proj.weight, shared.down_proj.weight)
+            return fused_shared_relu2_mlp(
+                hidden_states,
+                shared.up_proj.weight,
+                shared.down_proj.weight,
+                autocast_fp32=torch.is_autocast_enabled("cuda"),
+            )
         return shared(hidden_states)
 
     def _start_shared_overlap(self, flat: torch.Tensor, shared_fn: Callable[[], torch.Tensor]):

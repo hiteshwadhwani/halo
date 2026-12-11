@@ -276,23 +276,26 @@ class _FusedGatelessReLU2MoEFFN(torch.autograd.Function):
 
 
 class _FusedSharedReLU2MLP(torch.autograd.Function):
-    """``down_proj(relu2_fp32(up_proj(x)).to(bf16))`` saving only ``(x, up_out)`` and avoiding the fp32 tensor."""
+    """``down_proj(relu2(up_proj(x)))`` saving only ``(x, up_out)``; uses fp32 square under autocast, bf16 otherwise."""
 
     @staticmethod
-    def forward(ctx, hidden_states: torch.Tensor, up_weight: torch.Tensor, down_weight: torch.Tensor) -> torch.Tensor:
+    def forward(
+        ctx, hidden_states: torch.Tensor, up_weight: torch.Tensor, down_weight: torch.Tensor, autocast_fp32: bool
+    ) -> torch.Tensor:
         shape = hidden_states.shape
         x2 = hidden_states.reshape(-1, shape[-1])
         compute_dtype = x2.dtype
         up_w = up_weight.to(compute_dtype)
         down_w = down_weight.to(compute_dtype)
         up_out = F.linear(x2, up_w)
-        act = _autocast_relu2_fwd_bf16(up_out)
+        act = _autocast_relu2_fwd_bf16(up_out) if autocast_fp32 else _relu2_fwd(up_out)
         out = F.linear(act, down_w)
         del act
         ctx.shape = shape
         ctx.compute_dtype = compute_dtype
         ctx.up_dtype = up_weight.dtype
         ctx.down_dtype = down_weight.dtype
+        ctx.autocast_fp32 = autocast_fp32
         ctx.save_for_backward(x2, up_out, up_weight, down_weight)
         return out.view(shape)
 
@@ -313,10 +316,13 @@ class _FusedSharedReLU2MLP(torch.autograd.Function):
 
         if needs_x or needs_up:
             d_act = dy @ down_w
-            act, d_up_out = _autocast_relu2_bwd_recompute_bf16(up_out, d_act, write_act=needs_down)
+            if ctx.autocast_fp32:
+                act, d_up_out = _autocast_relu2_bwd_recompute_bf16(up_out, d_act, write_act=needs_down)
+            else:
+                act, d_up_out = _relu2_bwd_recompute(up_out, d_act, write_act=needs_down)
             del d_act
         elif needs_down:
-            act = _autocast_relu2_fwd_bf16(up_out)
+            act = _autocast_relu2_fwd_bf16(up_out) if ctx.autocast_fp32 else _relu2_fwd(up_out)
             d_up_out = None
         else:
             act = d_up_out = None
@@ -337,7 +343,7 @@ class _FusedSharedReLU2MLP(torch.autograd.Function):
                 grad_up = grad_up.to(ctx.up_dtype)
         else:
             grad_up = None
-        return grad_x, grad_up, grad_down
+        return grad_x, grad_up, grad_down, None
 
 
 def fused_gateless_relu2_moe_ffn(
@@ -353,9 +359,9 @@ def fused_gateless_relu2_moe_ffn(
 
 
 def fused_shared_relu2_mlp(
-    hidden_states: torch.Tensor, up_weight: torch.Tensor, down_weight: torch.Tensor
+    hidden_states: torch.Tensor, up_weight: torch.Tensor, down_weight: torch.Tensor, *, autocast_fp32: bool = True
 ) -> torch.Tensor:
-    return _FusedSharedReLU2MLP.apply(hidden_states, up_weight, down_weight)
+    return _FusedSharedReLU2MLP.apply(hidden_states, up_weight, down_weight, autocast_fp32)
 
 
 def warm_moe_ffn_relu2_kernels(
@@ -365,8 +371,8 @@ def warm_moe_ffn_relu2_kernels(
     if device.type != "cuda":
         return
     with torch.inference_mode(False):
-        if routed_width > 0:
-            x = torch.zeros((2, routed_width), device=device, dtype=dtype)
+        for width in dict.fromkeys(w for w in (routed_width, shared_width) if w is not None and w > 0):
+            x = torch.zeros((2, width), device=device, dtype=dtype)
             dy = torch.zeros_like(x)
             _relu2_fwd(x)
             _relu2_bwd_recompute(x, dy, write_act=True)
