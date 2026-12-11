@@ -20,6 +20,7 @@ from halo.env import env_flag
 from halo.kernels.fused_rms_norm import fused_rms_norm, uses_fused_rms_norm, warm_fused_rms_norm_kernels
 from halo.kernels.gated_rms_norm import (
     fused_gated_rms_norm,
+    fused_gated_rms_norm_linear,
     uses_nemotron_fused_gated_norm,
     warm_gated_rms_norm_kernels,
 )
@@ -369,6 +370,76 @@ def _run_mamba_body_cudagraph(
         return graphed(*args)
 
 
+def _can_use_mamba_fused_norm_linear(
+    mixer: nn.Module,
+    hidden_states: torch.Tensor,
+    cache,
+    kwargs: dict,
+) -> bool:
+    return (
+        mixer.training
+        and torch.is_grad_enabled()
+        and cache is None
+        and kwargs.get("seq_idx") is None
+        and hidden_states.is_cuda
+        and hidden_states.dtype is torch.bfloat16
+        and hidden_states.shape[0] * hidden_states.shape[1] > _MAMBA_CUDAGRAPH_MAX_TOKENS
+        and uses_mamba_ssd_kernel()
+        and uses_nemotron_fused_gated_norm()
+        and nemotron_modeling.causal_conv1d_fn is not None
+        and isinstance(mixer.norm, nemotron_modeling.NemotronHRMSNormGated)
+        and type(mixer.out_proj) is nn.Linear
+        and mixer.out_proj.bias is None
+        and not mixer.out_proj._forward_pre_hooks
+        and not mixer.out_proj._forward_hooks
+        and not isinstance(mixer.out_proj.weight, DTensor)
+        and not isinstance(mixer.norm.weight, DTensor)
+    )
+
+
+def _run_mamba_fused_norm_linear(
+    mixer: nn.Module, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None
+) -> torch.Tensor:
+    batch_size, seq_len, _ = hidden_states.shape
+    dtype = hidden_states.dtype
+    masked = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
+    projected_states = mixer.in_proj(masked)
+    gate, x_b_c, dt = projected_states.split([mixer.intermediate_size, mixer.conv_dim, mixer.num_heads], dim=-1)
+    x_b_c = nemotron_modeling.causal_conv1d_fn(
+        x_b_c.transpose(1, 2),
+        mixer.conv1d.weight.squeeze(1),
+        mixer.conv1d.bias,
+        activation=mixer.activation,
+    ).transpose(1, 2)
+    x_b_c = nemotron_modeling.apply_mask_to_padding_states(x_b_c, attention_mask)
+    gn = mixer.n_groups * mixer.ssm_state_size
+    x, b_t, c_t = torch.split(x_b_c, [mixer.intermediate_size, gn, gn], dim=-1)
+    a_neg = -torch.exp(mixer.A_log.float())
+    with torch.amp.autocast("cuda", enabled=False):
+        scan_output, _ = mamba_ssd_chunk_scan(
+            x.view(batch_size, seq_len, mixer.num_heads, mixer.head_dim),
+            dt,
+            a_neg,
+            b_t.view(batch_size, seq_len, mixer.n_groups, mixer.ssm_state_size),
+            c_t.view(batch_size, seq_len, mixer.n_groups, mixer.ssm_state_size),
+            mixer.chunk_size,
+            mixer.D,
+            mixer.dt_bias,
+            None,
+            True,
+            mixer.time_step_limit,
+        )
+    return fused_gated_rms_norm_linear(
+        scan_output.reshape(batch_size, seq_len, -1),
+        gate,
+        mixer.norm.weight,
+        mixer.out_proj.weight,
+        mixer.norm.group_size,
+        mixer.norm.variance_epsilon,
+        dtype,
+    )
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -391,6 +462,8 @@ def _patch_mamba_mixer() -> None:
             projected_states = self.in_proj(masked)
             scan_output = _run_mamba_body_cudagraph(self, projected_states, attention_mask, hidden_states.dtype)
             return self.out_proj(scan_output)
+        if _can_use_mamba_fused_norm_linear(self, hidden_states, cache, kwargs):
+            return _run_mamba_fused_norm_linear(self, hidden_states, attention_mask)
         return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__

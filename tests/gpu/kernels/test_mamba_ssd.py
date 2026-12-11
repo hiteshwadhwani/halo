@@ -17,6 +17,7 @@ from halo.kernels.fused_relu2 import AutocastReLUSquared, FusedReLUSquared
 from halo.kernels.fused_rms_norm import fused_rms_norm, warm_fused_rms_norm_kernels
 from halo.kernels.gated_rms_norm import (
     fused_gated_rms_norm,
+    fused_gated_rms_norm_linear,
     gated_rms_norm_compiled_kernel_counts,
     warm_gated_rms_norm_kernels,
 )
@@ -769,6 +770,27 @@ def test_moe_ffn_drop_cheap_intermediates_parity():
     assert _rel_l2(xf.grad, xr.grad) < 5e-3
     assert _rel_l2(uf.grad, ur.grad) < 5e-3
     assert _rel_l2(df.grad, dr.grad) < 5e-3
+
+    # Fused gated RMSNorm + out_proj parity against eager fused_gated_rms_norm(x, g).to(bf16) @ out_w.T.
+    gx = torch.randn(2, 256, 4096, device=dev, dtype=torch.float32)
+    gg = torch.randn(2, 256, 4096, device=dev, dtype=torch.bfloat16)
+    gw = torch.randn(4096, device=dev, dtype=torch.bfloat16)
+    gl = torch.randn(2688, 4096, device=dev, dtype=torch.bfloat16) * 0.02
+    gdy = torch.randn(2, 256, 2688, device=dev, dtype=torch.bfloat16) * 0.1
+
+    gxr, ggr, gwr, glr = (t.clone().requires_grad_(True) for t in (gx, gg, gw, gl))
+    gyr = torch.nn.functional.linear(fused_gated_rms_norm(gxr, ggr, gwr, 512, 1e-5).to(torch.bfloat16), glr)
+    gyr.backward(gdy)
+
+    gxf, ggf, gwf, glf = (t.clone().requires_grad_(True) for t in (gx, gg, gw, gl))
+    gyf = fused_gated_rms_norm_linear(gxf, ggf, gwf, glf, 512, 1e-5, torch.bfloat16)
+    gyf.backward(gdy)
+
+    assert _rel_l2(gyf, gyr) < 1e-3
+    assert _rel_l2(gxf.grad, gxr.grad) < 2e-3
+    assert _rel_l2(ggf.grad, ggr.grad) < 2e-3
+    assert _rel_l2(gwf.grad, gwr.grad) < 5e-3
+    assert _rel_l2(glf.grad, glr.grad) < 5e-3
 
 
 @gpu_test_main(exact_world_size=1, prefix="mamba_ssd", partial_state=False)
